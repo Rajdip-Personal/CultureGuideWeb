@@ -1,0 +1,814 @@
+/**
+ * Itinerary Input Screen
+ *
+ * Allows users to enter their daily itinerary in free-form text.
+ * Uses AI to parse and structure the itinerary automatically.
+ */
+
+import React, { useState, useEffect, useCallback } from 'react';
+import {
+  View,
+  Text,
+  TextInput,
+  TouchableOpacity,
+  ScrollView,
+  StyleSheet,
+  ActivityIndicator,
+  Alert,
+  Platform
+} from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
+import { useLocalSearchParams, router, usePathname } from 'expo-router';
+import { parseItineraryWithAI, getTokenUsageStats } from '../../../services/itineraryParser';
+import { geocodeAttraction } from '../../../services/geocodingService';
+import { storageService } from '../../../services/storageService';
+import { getRestaurantRecommendations } from '../../../services/hybridRecommendationEngine';
+import { generateRoutePath } from '../../../utils/routePathGenerator';
+import { DailyItinerary, ItineraryAttraction } from '../../../types';
+
+export default function ItineraryInputScreen() {
+  const pathname = usePathname();
+  console.log('[ItineraryInput] Current pathname:', pathname);
+
+  // Extract cityId from pathname: /cities/venice/itinerary -> venice
+  const cityId = pathname.split('/')[2];
+  console.log('[ItineraryInput] Extracted cityId:', cityId);
+
+  const [date, setDate] = useState(new Date().toISOString().split('T')[0]);
+  const [itineraryText, setItineraryText] = useState('');
+  const [parsedAttractions, setParsedAttractions] = useState<ItineraryAttraction[]>([]);
+  const [isParsing, setIsParsing] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
+  const [isLoading, setIsLoading] = useState(true);
+  const [tokenWarning, setTokenWarning] = useState<string | undefined>();
+  const [tokenStats, setTokenStats] = useState<any>(null);
+
+  // Venice AI generation state
+  const [isGeneratingVeniceAI, setIsGeneratingVeniceAI] = useState(false);
+  const [veniceGenerationProgress, setVeniceGenerationProgress] = useState<string>('');
+  const [veniceGenerationCost, setVeniceGenerationCost] = useState<number>(0);
+
+  // Load existing itinerary on mount
+  useEffect(() => {
+    loadItinerary();
+  }, [date, cityId]);
+
+  async function loadItinerary() {
+    try {
+      setIsLoading(true);
+      const existing = await storageService.getItinerary(date, cityId);
+
+      if (existing && existing.attractions.length > 0) {
+        // Reconstruct text from existing attractions
+        const text = existing.attractions
+          .map(attr => {
+            if (attr.isPlaceholder) {
+              return attr.notes || attr.name;
+            }
+            return `${attr.estimatedTime} - ${attr.name}${
+              attr.estimatedDuration ? ` (${Math.round(attr.estimatedDuration / 60)} hours)` : ''
+            }`;
+          })
+          .join('\n');
+
+        setItineraryText(text);
+        setParsedAttractions(existing.attractions);
+      } else {
+        // Set placeholder text for new itinerary
+        setItineraryText(getPlaceholderText());
+      }
+
+      // Load token stats
+      const stats = await getTokenUsageStats();
+      setTokenStats(stats);
+    } catch (error) {
+      console.error('Failed to load itinerary:', error);
+      Alert.alert('Error', 'Failed to load itinerary');
+    } finally {
+      setIsLoading(false);
+    }
+  }
+
+  function getPlaceholderText(): string {
+    return `Example:
+9:00 AM - Louvre Museum (2-3 hours)
+12:30 PM - Lunch break
+2:00 PM - Walk to Notre Dame (30 min)
+3:00 PM - Notre-Dame Cathedral (1 hour)
+Evening - Eiffel Tower`;
+  }
+
+  // Debounced parsing
+  useEffect(() => {
+    if (!itineraryText.trim() || itineraryText === getPlaceholderText()) {
+      setParsedAttractions([]);
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      handleParse();
+    }, 2000); // Parse 2 seconds after user stops typing
+
+    return () => clearTimeout(timer);
+  }, [itineraryText]);
+
+  async function handleParse() {
+    if (!itineraryText.trim() || itineraryText === getPlaceholderText()) {
+      return;
+    }
+
+    console.log('[ItineraryInput] Starting parse...');
+    setIsParsing(true);
+
+    try {
+      // Parse with AI
+      const result = await parseItineraryWithAI(itineraryText, cityId);
+      console.log('[ItineraryInput] Parsed attractions:', result.attractions);
+
+      // Geocode attractions
+      const attractionsWithCoords: ItineraryAttraction[] = [];
+      for (const attr of result.attractions) {
+        if (attr.isPlaceholder) {
+          // Skip geocoding for placeholders
+          attractionsWithCoords.push(attr);
+          continue;
+        }
+
+        // Skip attractions with undefined/empty names
+        if (!attr.name || attr.name.trim() === '') {
+          console.warn('[ItineraryInput] Skipping attraction with no name:', attr);
+          continue;
+        }
+
+        const coords = await geocodeAttraction(attr.name, cityId);
+        attractionsWithCoords.push({
+          ...attr,
+          coordinates: coords || undefined
+        });
+      }
+
+      setParsedAttractions(attractionsWithCoords);
+      setTokenWarning(result.warning);
+
+      // Update token stats
+      const stats = await getTokenUsageStats();
+      setTokenStats(stats);
+
+      console.log('[ItineraryInput] Parse complete:', attractionsWithCoords.length, 'attractions');
+    } catch (error: any) {
+      console.error('[ItineraryInput] Parse error:', error);
+      Alert.alert(
+        'Parse Error',
+        error.message || 'Failed to parse itinerary. Please try again.'
+      );
+    } finally {
+      setIsParsing(false);
+    }
+  }
+
+  /**
+   * Handle Venice AI generation in real-time
+   * Triggers when saving a Venice itinerary
+   */
+  async function handleVeniceAIGeneration(itinerary: DailyItinerary) {
+    setIsGeneratingVeniceAI(true);
+    setVeniceGenerationCost(0);
+
+    try {
+      // Step 1: Generate route (without current location for planning mode)
+      setVeniceGenerationProgress('Generating route...');
+      const routePath = generateRoutePath(itinerary.attractions);
+      console.log('[VeniceAI] Route generated:', routePath.points.length, 'points');
+
+      // Step 2: Generate AI recommendations for all meals
+      let totalCost = 0;
+
+      // Breakfast
+      setVeniceGenerationProgress('Discovering breakfast spots...');
+      const breakfastResult = await getRestaurantRecommendations(
+        cityId,
+        routePath,
+        itinerary.attractions,
+        'breakfast'
+      );
+      totalCost += breakfastResult.cost;
+
+      // Lunch
+      setVeniceGenerationProgress('Finding lunch restaurants...');
+      const lunchResult = await getRestaurantRecommendations(
+        cityId,
+        routePath,
+        itinerary.attractions,
+        'lunch'
+      );
+      totalCost += lunchResult.cost;
+
+      // Dinner
+      setVeniceGenerationProgress('Analyzing dinner options...');
+      const dinnerResult = await getRestaurantRecommendations(
+        cityId,
+        routePath,
+        itinerary.attractions,
+        'dinner'
+      );
+      totalCost += dinnerResult.cost;
+
+      setVeniceGenerationCost(totalCost);
+
+      // Step 3: Show completion message
+      const source = breakfastResult.source;
+      let message = '';
+
+      if (source === 'ai') {
+        message = `AI recommendations generated for $${totalCost.toFixed(2)}. These will be cached for 7 days to help future travelers.`;
+      } else if (source === 'cache') {
+        message = `Using cached recommendations from a previous traveler. No additional cost!`;
+      } else {
+        message = `Using manually curated recommendations. No AI cost incurred.`;
+      }
+
+      Alert.alert(
+        'Venice Recommendations Ready!',
+        message,
+        [
+          { text: 'Later', style: 'cancel' },
+          {
+            text: 'View Recommendations',
+            onPress: () => {
+              router.push(`/cities/${cityId}/restaurants`);
+            }
+          }
+        ]
+      );
+
+    } catch (error) {
+      console.error('[VeniceAI] Generation error:', error);
+      Alert.alert(
+        'Generation Failed',
+        'Failed to generate AI recommendations. You can still view nearby restaurants.',
+        [
+          { text: 'OK', onPress: () => router.push(`/cities/${cityId}/restaurants`) }
+        ]
+      );
+    } finally {
+      setIsGeneratingVeniceAI(false);
+      setVeniceGenerationProgress('');
+    }
+  }
+
+  async function handleSave() {
+    if (parsedAttractions.length === 0) {
+      Alert.alert('No Itinerary', 'Please enter your itinerary first.');
+      return;
+    }
+
+    console.log('[ItineraryInput] Saving itinerary...');
+    setIsSaving(true);
+
+    try {
+      const itinerary: DailyItinerary = {
+        id: `${cityId}-${date}`,
+        date,
+        cityId,
+        attractions: parsedAttractions,
+        createdAt: Date.now(),
+        updatedAt: Date.now()
+      };
+
+      await storageService.saveItinerary(itinerary);
+      console.log('[ItineraryInput] Saved successfully');
+
+      // Detect Venice and trigger real-time AI generation
+      if (cityId.toLowerCase().includes('venice')) {
+        console.log('[ItineraryInput] Venice detected - triggering AI generation');
+        setIsSaving(false); // End saving state
+        await handleVeniceAIGeneration(itinerary);
+        return;
+      }
+
+      // For non-Venice cities, show normal success message
+      Alert.alert(
+        'Success',
+        'Itinerary saved! View restaurant recommendations now?',
+        [
+          { text: 'Later', style: 'cancel' },
+          {
+            text: 'View Recommendations',
+            onPress: () => {
+              router.push(`/cities/${cityId}/restaurants`);
+            }
+          }
+        ]
+      );
+    } catch (error) {
+      console.error('[ItineraryInput] Save error:', error);
+      Alert.alert('Error', 'Failed to save itinerary. Please try again.');
+    } finally {
+      setIsSaving(false);
+    }
+  }
+
+  async function handleClear() {
+    Alert.alert(
+      'Clear Itinerary',
+      'This will delete your itinerary for this date. Continue?',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Clear',
+          style: 'destructive',
+          onPress: async () => {
+            setItineraryText('');
+            setParsedAttractions([]);
+            try {
+              await storageService.deleteItinerary(`${cityId}-${date}`);
+            } catch (error) {
+              console.error('Failed to delete itinerary:', error);
+            }
+          }
+        }
+      ]
+    );
+  }
+
+  if (isLoading) {
+    return (
+      <SafeAreaView style={styles.container}>
+        <View style={styles.loadingContainer}>
+          <ActivityIndicator size="large" color="#007AFF" />
+          <Text style={styles.loadingText}>Loading itinerary...</Text>
+        </View>
+      </SafeAreaView>
+    );
+  }
+
+  // Venice AI generation progress modal
+  if (isGeneratingVeniceAI) {
+    return (
+      <SafeAreaView style={styles.container}>
+        <View style={styles.modalOverlay}>
+          <View style={styles.progressModal}>
+            <Text style={styles.modalTitle}>🤖 Generating Recommendations</Text>
+
+            <ActivityIndicator
+              size="large"
+              color="#007AFF"
+              style={styles.modalSpinner}
+            />
+
+            <Text style={styles.progressText}>
+              {veniceGenerationProgress || 'Preparing...'}
+            </Text>
+
+            {veniceGenerationCost > 0 && (
+              <Text style={styles.costText}>
+                Cost: ${veniceGenerationCost.toFixed(2)}
+              </Text>
+            )}
+
+            <Text style={styles.estimateText}>
+              This may take 30-60 seconds
+            </Text>
+
+            <TouchableOpacity
+              style={styles.cancelButton}
+              onPress={() => {
+                setIsGeneratingVeniceAI(false);
+                setVeniceGenerationProgress('');
+                Alert.alert(
+                  'Generation Cancelled',
+                  'You can still view nearby restaurants or try again later.'
+                );
+              }}
+            >
+              <Text style={styles.cancelButtonText}>Cancel</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      </SafeAreaView>
+    );
+  }
+
+  return (
+    <SafeAreaView style={styles.container}>
+      <ScrollView style={styles.scrollView} keyboardShouldPersistTaps="handled">
+        <View style={styles.header}>
+          <Text style={styles.title}>📅 Daily Itinerary</Text>
+          <Text style={styles.subtitle}>
+            Enter your plans for the day and we'll recommend restaurants along your route
+          </Text>
+        </View>
+
+        {/* Date selector */}
+        <View style={styles.section}>
+          <Text style={styles.label}>Date</Text>
+          <TextInput
+            style={styles.dateInput}
+            value={date}
+            onChangeText={setDate}
+            placeholder="YYYY-MM-DD"
+            placeholderTextColor="#999"
+          />
+          <Text style={styles.hint}>Format: 2025-04-15</Text>
+        </View>
+
+        {/* Itinerary input */}
+        <View style={styles.section}>
+          <Text style={styles.label}>Your Itinerary</Text>
+          <TextInput
+            style={styles.textInput}
+            value={itineraryText}
+            onChangeText={setItineraryText}
+            multiline={true}
+            numberOfLines={10}
+            placeholder={getPlaceholderText()}
+            placeholderTextColor="#999"
+            textAlignVertical="top"
+          />
+          <Text style={styles.hint}>
+            💡 Tip: Use any format - AI will understand it! Include times and durations for best results.
+          </Text>
+        </View>
+
+        {/* Parsing indicator */}
+        {isParsing && (
+          <View style={styles.parsingBox}>
+            <ActivityIndicator size="small" color="#007AFF" />
+            <Text style={styles.parsingText}>Parsing your itinerary...</Text>
+          </View>
+        )}
+
+        {/* Token warning */}
+        {tokenWarning && (
+          <View style={styles.warningBox}>
+            <Text style={styles.warningText}>{tokenWarning}</Text>
+          </View>
+        )}
+
+        {/* Token stats */}
+        {tokenStats && (
+          <View style={styles.statsBox}>
+            <Text style={styles.statsTitle}>📊 Token Usage</Text>
+            <Text style={styles.statsText}>
+              {tokenStats.used.toLocaleString()} / {tokenStats.limit.toLocaleString()} tokens ({tokenStats.percentage}%)
+            </Text>
+            <Text style={styles.statsText}>Cost estimate: {tokenStats.costEstimate}</Text>
+          </View>
+        )}
+
+        {/* Parsed attractions preview */}
+        {parsedAttractions.length > 0 && (
+          <View style={styles.section}>
+            <Text style={styles.sectionTitle}>Parsed Attractions ({parsedAttractions.length})</Text>
+
+            {parsedAttractions.map((attr, idx) => (
+              <View
+                key={attr.id}
+                style={[
+                  styles.attractionCard,
+                  attr.isPlaceholder && styles.placeholderCard
+                ]}
+              >
+                <View style={styles.attractionHeader}>
+                  <Text style={styles.attractionName}>
+                    {idx + 1}. {attr.name}
+                  </Text>
+                  {attr.coordinates && (
+                    <Text style={styles.coordsBadge}>📍</Text>
+                  )}
+                </View>
+
+                {!attr.isPlaceholder && (
+                  <View style={styles.attractionDetails}>
+                    {attr.estimatedTime && (
+                      <Text style={styles.detailText}>⏰ {attr.estimatedTime}</Text>
+                    )}
+                    {attr.estimatedDuration > 0 && (
+                      <Text style={styles.detailText}>
+                        ⌚ {Math.round(attr.estimatedDuration / 60)}h {attr.estimatedDuration % 60}m
+                      </Text>
+                    )}
+                  </View>
+                )}
+
+                {attr.isPlaceholder && (
+                  <Text style={styles.placeholderText}>(Placeholder - used for meal timing)</Text>
+                )}
+
+                {!attr.coordinates && !attr.isPlaceholder && (
+                  <Text style={styles.warningText}>⚠️ Location not found</Text>
+                )}
+              </View>
+            ))}
+          </View>
+        )}
+
+        {/* Action buttons */}
+        <View style={styles.buttonRow}>
+          <TouchableOpacity
+            style={[styles.button, styles.secondaryButton]}
+            onPress={handleClear}
+            disabled={isSaving || isParsing}
+          >
+            <Text style={styles.secondaryButtonText}>Clear</Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={[styles.button, styles.primaryButton]}
+            onPress={handleSave}
+            disabled={isSaving || isParsing || parsedAttractions.length === 0}
+          >
+            {isSaving ? (
+              <ActivityIndicator color="#fff" />
+            ) : (
+              <Text style={styles.buttonText}>Save & Continue</Text>
+            )}
+          </TouchableOpacity>
+        </View>
+
+        {/* Help section */}
+        <View style={styles.helpBox}>
+          <Text style={styles.helpTitle}>ℹ️ How It Works</Text>
+          <Text style={styles.helpText}>
+            1. Enter your daily plans in any format{'\n'}
+            2. AI parses and structures your itinerary{'\n'}
+            3. We find coordinates for each attraction{'\n'}
+            4. Generate a route path for restaurant recommendations{'\n'}
+            5. View curated restaurants along your route!
+          </Text>
+        </View>
+      </ScrollView>
+    </SafeAreaView>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: {
+    flex: 1,
+    backgroundColor: '#f5f5f5'
+  },
+  scrollView: {
+    flex: 1,
+    padding: 16
+  },
+  loadingContainer: {
+    flex: 1,
+    justifyContent: 'center',
+    alignItems: 'center'
+  },
+  loadingText: {
+    marginTop: 12,
+    fontSize: 16,
+    color: '#666'
+  },
+  header: {
+    marginBottom: 24
+  },
+  title: {
+    fontSize: 28,
+    fontWeight: 'bold',
+    color: '#333',
+    marginBottom: 8
+  },
+  subtitle: {
+    fontSize: 16,
+    color: '#666',
+    lineHeight: 22
+  },
+  section: {
+    marginBottom: 20
+  },
+  sectionTitle: {
+    fontSize: 18,
+    fontWeight: '600',
+    color: '#333',
+    marginBottom: 12
+  },
+  label: {
+    fontSize: 16,
+    fontWeight: '600',
+    color: '#555',
+    marginBottom: 8
+  },
+  dateInput: {
+    backgroundColor: '#fff',
+    borderRadius: 8,
+    padding: 12,
+    fontSize: 16,
+    borderWidth: 1,
+    borderColor: '#ddd'
+  },
+  textInput: {
+    backgroundColor: '#fff',
+    borderRadius: 8,
+    padding: 12,
+    fontSize: 15,
+    borderWidth: 1,
+    borderColor: '#ddd',
+    minHeight: 200,
+    textAlignVertical: 'top'
+  },
+  hint: {
+    fontSize: 13,
+    color: '#999',
+    marginTop: 6,
+    fontStyle: 'italic'
+  },
+  parsingBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#E3F2FD',
+    padding: 12,
+    borderRadius: 8,
+    marginBottom: 16
+  },
+  parsingText: {
+    marginLeft: 8,
+    fontSize: 14,
+    color: '#1976D2'
+  },
+  warningBox: {
+    backgroundColor: '#FFF3CD',
+    padding: 12,
+    borderRadius: 8,
+    marginBottom: 16,
+    borderWidth: 1,
+    borderColor: '#FFC107'
+  },
+  warningText: {
+    fontSize: 13,
+    color: '#856404'
+  },
+  statsBox: {
+    backgroundColor: '#E8F5E9',
+    padding: 12,
+    borderRadius: 8,
+    marginBottom: 16
+  },
+  statsTitle: {
+    fontSize: 14,
+    fontWeight: '600',
+    color: '#2E7D32',
+    marginBottom: 6
+  },
+  statsText: {
+    fontSize: 13,
+    color: '#2E7D32',
+    marginBottom: 2
+  },
+  attractionCard: {
+    backgroundColor: '#fff',
+    padding: 14,
+    borderRadius: 8,
+    marginBottom: 10,
+    borderWidth: 1,
+    borderColor: '#e0e0e0'
+  },
+  placeholderCard: {
+    backgroundColor: '#f9f9f9',
+    borderStyle: 'dashed'
+  },
+  attractionHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 8
+  },
+  attractionName: {
+    fontSize: 16,
+    fontWeight: '600',
+    color: '#333',
+    flex: 1
+  },
+  coordsBadge: {
+    fontSize: 18
+  },
+  attractionDetails: {
+    flexDirection: 'row',
+    gap: 16
+  },
+  detailText: {
+    fontSize: 14,
+    color: '#666'
+  },
+  placeholderText: {
+    fontSize: 13,
+    color: '#999',
+    fontStyle: 'italic'
+  },
+  buttonRow: {
+    flexDirection: 'row',
+    gap: 12,
+    marginTop: 20,
+    marginBottom: 20
+  },
+  button: {
+    flex: 1,
+    paddingVertical: 14,
+    paddingHorizontal: 20,
+    borderRadius: 8,
+    alignItems: 'center',
+    justifyContent: 'center'
+  },
+  primaryButton: {
+    backgroundColor: '#34C759'
+  },
+  secondaryButton: {
+    backgroundColor: '#fff',
+    borderWidth: 1,
+    borderColor: '#ddd'
+  },
+  buttonText: {
+    color: '#fff',
+    fontSize: 16,
+    fontWeight: '600'
+  },
+  secondaryButtonText: {
+    color: '#555',
+    fontSize: 16,
+    fontWeight: '600'
+  },
+  helpBox: {
+    backgroundColor: '#fff',
+    padding: 16,
+    borderRadius: 8,
+    marginBottom: 20,
+    borderWidth: 1,
+    borderColor: '#e0e0e0'
+  },
+  helpTitle: {
+    fontSize: 15,
+    fontWeight: '600',
+    color: '#333',
+    marginBottom: 8
+  },
+  helpText: {
+    fontSize: 14,
+    color: '#666',
+    lineHeight: 22
+  },
+
+  // Venice AI generation modal styles
+  modalOverlay: {
+    flex: 1,
+    backgroundColor: 'rgba(0, 0, 0, 0.5)',
+    justifyContent: 'center',
+    alignItems: 'center',
+    padding: 20
+  },
+  progressModal: {
+    backgroundColor: '#fff',
+    borderRadius: 16,
+    padding: 24,
+    width: '90%',
+    maxWidth: 400,
+    alignItems: 'center',
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.3,
+    shadowRadius: 8,
+    elevation: 8
+  },
+  modalTitle: {
+    fontSize: 20,
+    fontWeight: 'bold',
+    color: '#333',
+    marginBottom: 20,
+    textAlign: 'center'
+  },
+  modalSpinner: {
+    marginVertical: 16
+  },
+  progressText: {
+    fontSize: 16,
+    color: '#007AFF',
+    marginTop: 12,
+    marginBottom: 8,
+    textAlign: 'center'
+  },
+  costText: {
+    fontSize: 14,
+    color: '#666',
+    marginTop: 8,
+    fontWeight: '600'
+  },
+  estimateText: {
+    fontSize: 13,
+    color: '#999',
+    marginTop: 8,
+    marginBottom: 20,
+    textAlign: 'center'
+  },
+  cancelButton: {
+    backgroundColor: '#FF3B30',
+    paddingVertical: 12,
+    paddingHorizontal: 24,
+    borderRadius: 8,
+    marginTop: 8
+  },
+  cancelButtonText: {
+    color: '#fff',
+    fontSize: 16,
+    fontWeight: '600'
+  }
+});
