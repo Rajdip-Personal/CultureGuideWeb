@@ -45,3 +45,6 @@ yarn-error.*
 /tmp/
 expo_qr.html
 network-test.txt
+
+# unrelated projects
+Uttoron_newWebsite/
