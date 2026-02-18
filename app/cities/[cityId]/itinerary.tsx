@@ -402,6 +402,56 @@ Evening - Eiffel Tower`;
         {/* Date selector */}
         <View style={styles.section}>
           <Text style={styles.label}>Date</Text>
+
+          {/* Quick date selection buttons */}
+          <View style={styles.dateButtonsRow}>
+            <TouchableOpacity
+              style={[
+                styles.dateButton,
+                date === new Date().toISOString().split('T')[0] && styles.dateButtonActive
+              ]}
+              onPress={() => setDate(new Date().toISOString().split('T')[0])}
+            >
+              <Text style={[
+                styles.dateButtonText,
+                date === new Date().toISOString().split('T')[0] && styles.dateButtonTextActive
+              ]}>
+                Today
+              </Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={[
+                styles.dateButton,
+                date === new Date(Date.now() + 86400000).toISOString().split('T')[0] && styles.dateButtonActive
+              ]}
+              onPress={() => setDate(new Date(Date.now() + 86400000).toISOString().split('T')[0])}
+            >
+              <Text style={[
+                styles.dateButtonText,
+                date === new Date(Date.now() + 86400000).toISOString().split('T')[0] && styles.dateButtonTextActive
+              ]}>
+                Tomorrow
+              </Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={[
+                styles.dateButton,
+                date === new Date(Date.now() + 172800000).toISOString().split('T')[0] && styles.dateButtonActive
+              ]}
+              onPress={() => setDate(new Date(Date.now() + 172800000).toISOString().split('T')[0])}
+            >
+              <Text style={[
+                styles.dateButtonText,
+                date === new Date(Date.now() + 172800000).toISOString().split('T')[0] && styles.dateButtonTextActive
+              ]}>
+                Day After
+              </Text>
+            </TouchableOpacity>
+          </View>
+
+          {/* Custom date input */}
           <TextInput
             style={styles.dateInput}
             value={date}
@@ -409,7 +459,7 @@ Evening - Eiffel Tower`;
             placeholder="YYYY-MM-DD"
             placeholderTextColor="#999"
           />
-          <Text style={styles.hint}>Format: 2025-04-15</Text>
+          <Text style={styles.hint}>Or enter a custom date (format: 2025-04-15)</Text>
         </View>
 
         {/* Itinerary input */}
@@ -589,6 +639,33 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     color: '#555',
     marginBottom: 8
+  },
+  dateButtonsRow: {
+    flexDirection: 'row',
+    gap: 10,
+    marginBottom: 15,
+  },
+  dateButton: {
+    flex: 1,
+    backgroundColor: '#f0f0f0',
+    paddingVertical: 12,
+    paddingHorizontal: 16,
+    borderRadius: 8,
+    alignItems: 'center',
+    borderWidth: 1,
+    borderColor: '#ddd',
+  },
+  dateButtonActive: {
+    backgroundColor: '#007AFF',
+    borderColor: '#007AFF',
+  },
+  dateButtonText: {
+    fontSize: 14,
+    fontWeight: '600' as any,
+    color: '#333',
+  },
+  dateButtonTextActive: {
+    color: '#fff',
   },
   dateInput: {
     backgroundColor: '#fff',
