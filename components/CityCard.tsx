@@ -1,4 +1,4 @@
-import { View, Text, StyleSheet, Pressable } from 'react-native';
+import { Text, StyleSheet, Pressable } from 'react-native';
 import { City } from '../types';
 
 interface CityCardProps {
@@ -9,9 +9,11 @@ interface CityCardProps {
 export default function CityCard({ city, onPress }: CityCardProps) {
   return (
     <Pressable
-      style={styles.card}
+      style={({ pressed }) => [
+        styles.card,
+        pressed && styles.cardPressed,
+      ]}
       onPress={onPress}
-      activeOpacity={0.7}
     >
       <Text style={styles.cityName}>{city.name}</Text>
       <Text style={styles.cityCountry}>{city.country}</Text>
@@ -33,6 +35,9 @@ const styles = StyleSheet.create({
     shadowRadius: 4,
     elevation: 3,
     position: 'relative' as any,
+  },
+  cardPressed: {
+    opacity: 0.7,
   },
   cityName: {
     fontSize: 24,
