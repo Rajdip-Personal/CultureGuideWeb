@@ -15,12 +15,13 @@ import {
   TouchableOpacity,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { useState, useEffect } from 'react';
-import { useLocalSearchParams } from 'expo-router';
+import { useState, useEffect, useCallback } from 'react';
+import { useLocalSearchParams, Stack, router, useFocusEffect } from 'expo-router';
 import { Restaurant, DietaryPreferences } from '../../../../types';
 import { storageService } from '../../../../services/storageService';
 import { formatDistance } from '../../../../services/locationService';
 import EmptyState from '../../../../components/EmptyState';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 
 export default function RestaurantDetailScreen() {
   const { cityId, restaurantId } = useLocalSearchParams<{
@@ -37,23 +38,112 @@ export default function RestaurantDetailScreen() {
     loadRestaurant();
   }, [restaurantId]);
 
+  // Re-read dietary preferences when screen regains focus (e.g., after settings change)
+  useFocusEffect(
+    useCallback(() => {
+      storageService.getDietaryPreferences().then(prefs => {
+        setDietaryPreferences(prefs);
+      });
+    }, [])
+  );
+
   async function loadRestaurant() {
     try {
+      console.log('[RestaurantDetail] Loading restaurant:', restaurantId, 'for city:', cityId);
+
       // Load dietary preferences
       const prefs = await storageService.getDietaryPreferences();
       setDietaryPreferences(prefs);
 
-      // Load restaurant from cached list
-      const cached = await storageService.getCachedRestaurants(cityId);
+      // Strategy: Check multiple caches in priority order
 
-      if (cached) {
-        const found = cached.find((r) => r.id === restaurantId);
+      // 1. Try nearby restaurants cache
+      const nearbyCache = await storageService.getCachedRestaurants(cityId);
+      if (nearbyCache) {
+        const found = nearbyCache.find((r) => r.id === restaurantId);
         if (found) {
+          console.log('[RestaurantDetail] Found in nearby cache');
           setRestaurant(found);
+          return;
         }
       }
+
+      // 2. Try itinerary recommendations cache (updated pattern)
+      const allKeys = await AsyncStorage.getAllKeys();
+      console.log('[RestaurantDetail] Total storage keys:', allKeys.length);
+
+      const cacheKeys = allKeys.filter(k =>
+        k.includes(`@culture_guide:ai_cache:${cityId}:`) ||
+        k.includes(`ai_cache:${cityId}:`)
+      );
+
+      console.log(`[RestaurantDetail] Found ${cacheKeys.length} cache keys for ${cityId}`);
+      if (cacheKeys.length > 0) {
+        console.log('[RestaurantDetail] Cache keys:', cacheKeys);
+      }
+
+      for (const key of cacheKeys) {
+        console.log(`[RestaurantDetail] Checking: ${key}`);
+        const cacheData = await AsyncStorage.getItem(key);
+
+        if (cacheData) {
+          const parsed = JSON.parse(cacheData);
+          console.log('[RestaurantDetail] Cache structure:', Object.keys(parsed));
+
+          // Handle different cache formats
+          let allRecs: any[] = [];
+
+          // New format: single meal type per cache
+          if (Array.isArray(parsed)) {
+            console.log('[RestaurantDetail] Format: Direct array, count:', parsed.length);
+            allRecs = parsed;
+          } else if (parsed.recommendations && Array.isArray(parsed.recommendations)) {
+            // Direct recommendations array
+            console.log('[RestaurantDetail] Format: recommendations array, count:', parsed.recommendations.length);
+            allRecs = parsed.recommendations;
+          } else if (parsed.data) {
+            // Old format: multiple meal types
+            console.log('[RestaurantDetail] Format: data object with meals');
+            allRecs = [
+              ...(parsed.data?.breakfast || []),
+              ...(parsed.data?.lunch || []),
+              ...(parsed.data?.dinner || [])
+            ];
+          }
+
+          console.log(`[RestaurantDetail] Searching ${allRecs.length} restaurants for ID: ${restaurantId}`);
+
+          // Log first few IDs to help debugging
+          if (allRecs.length > 0) {
+            const sampleIds = allRecs.slice(0, 3).map(r => r.id || r.placeId || 'no-id');
+            console.log('[RestaurantDetail] Sample IDs from cache:', sampleIds);
+          }
+
+          const found = allRecs.find((r: any) => {
+            const idMatch = r.id === restaurantId;
+            const placeIdMatch = r.placeId === restaurantId;
+            if (idMatch || placeIdMatch) {
+              console.log('[RestaurantDetail] ✅ MATCH FOUND!', r.name);
+            }
+            return idMatch || placeIdMatch;
+          });
+
+          if (found) {
+            console.log('[RestaurantDetail] ✅ Success! Using restaurant:', found.name);
+            setRestaurant(found);
+            return;
+          } else {
+            console.log(`[RestaurantDetail] ❌ Not found in this cache (searched ${allRecs.length} items)`);
+          }
+        }
+      }
+
+      console.error('[RestaurantDetail] ❌ Restaurant not found in any cache');
+      console.error('[RestaurantDetail] Looking for ID:', restaurantId);
+      console.error('[RestaurantDetail] Searched', cacheKeys.length, 'cache keys');
+      console.error('[RestaurantDetail] Cache keys searched:', cacheKeys);
     } catch (error) {
-      console.error('Failed to load restaurant:', error);
+      console.error('[RestaurantDetail] Failed to load restaurant:', error);
     } finally {
       setIsLoading(false);
     }
@@ -61,24 +151,42 @@ export default function RestaurantDetailScreen() {
 
   if (isLoading) {
     return (
-      <SafeAreaView style={styles.container}>
-        <View style={styles.loadingContainer}>
-          <ActivityIndicator size="large" color="#007AFF" />
-          <Text style={styles.loadingText}>Loading restaurant...</Text>
-        </View>
-      </SafeAreaView>
+      <>
+        <Stack.Screen
+          options={{
+            title: 'Restaurant',
+            headerShown: true,
+            headerBackTitle: 'Back',
+          }}
+        />
+        <SafeAreaView style={styles.container}>
+          <View style={styles.loadingContainer}>
+            <ActivityIndicator size="large" color="#007AFF" />
+            <Text style={styles.loadingText}>Loading restaurant...</Text>
+          </View>
+        </SafeAreaView>
+      </>
     );
   }
 
   if (!restaurant) {
     return (
-      <SafeAreaView style={styles.container}>
-        <EmptyState
-          icon="🍽️"
-          title="Restaurant not found"
-          message="Unable to load restaurant details. Please try again."
+      <>
+        <Stack.Screen
+          options={{
+            title: 'Restaurant',
+            headerShown: true,
+            headerBackTitle: 'Back',
+          }}
         />
-      </SafeAreaView>
+        <SafeAreaView style={styles.container}>
+          <EmptyState
+            icon="🍽️"
+            title="Restaurant not found"
+            message="Unable to load restaurant details. Please try again."
+          />
+        </SafeAreaView>
+      </>
     );
   }
 
@@ -86,8 +194,16 @@ export default function RestaurantDetailScreen() {
   const safeDishesCount = countSafeDishes(restaurant, dietaryPreferences);
 
   return (
-    <SafeAreaView style={styles.container}>
-      <ScrollView>
+    <>
+      <Stack.Screen
+        options={{
+          title: restaurant?.name || 'Restaurant',
+          headerShown: true,
+          headerBackTitle: 'Back',
+        }}
+      />
+      <SafeAreaView style={styles.container}>
+        <ScrollView>
         {restaurant.imageUrl && (
           <Image
             source={{ uri: restaurant.imageUrl }}
@@ -224,6 +340,7 @@ export default function RestaurantDetailScreen() {
         </View>
       </ScrollView>
     </SafeAreaView>
+    </>
   );
 }
 

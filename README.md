@@ -14,27 +14,51 @@ A React Native Expo application for exploring museums and cultural exhibits.
 
 ```
 CultureGuide/
-├── app/                    # Expo Router pages
-│   ├── _layout.tsx        # Root layout
-│   ├── index.tsx          # Home screen
-│   └── exhibits.tsx       # Exhibits listing screen
-├── components/            # Reusable UI components
-│   └── ExhibitCard.tsx
-├── data/                  # Static data and samples
-│   └── sampleData.ts
-├── screens/               # Screen components (alternative to app/ for complex screens)
+├── app/                    # Expo Router pages (file-based routing)
+│   ├── _layout.tsx        # Root layout with offline banner + cache cleanup
+│   ├── index.tsx          # Redirect to /countries
+│   ├── countries.tsx      # Country selection (France, Italy)
+│   ├── countries/         # Country-specific screens
+│   ├── cities/            # City hub, itinerary, restaurants, settings, exhibits
+│   ├── exhibits/          # Museum exhibits (Musee d'Orsay tours, artworks)
+│   └── debug-errors.tsx   # Error debugging screen
+├── backend/               # Express.js API proxy server (OpenAI + Google Places)
+│   ├── server.js          # Main server with auth, validation, endpoints
+│   ├── .env               # API keys (never committed)
+│   └── package.json
+├── components/            # Reusable UI components (20+)
+├── config/                # API and backend configuration
+│   ├── api.ts             # Search params, cache TTL, rate limits
+│   └── backend.ts         # Backend URL and API endpoints
+├── data/                  # Static curated data
+│   ├── restaurants/       # Manual curation (paris: 43, rome: 40, venice: 15)
+│   ├── landmarks/         # Tourist trap detection landmarks (paris, rome, venice)
+│   ├── artworks/          # Museum artwork databases (Musee d'Orsay)
+│   ├── cities.ts          # City definitions with coordinates
+│   └── sampleData.ts      # Sample exhibit data
+├── hooks/                 # Custom React hooks
+│   └── useNetworkStatus.ts
 ├── services/              # Business logic and API services
-│   └── storageService.ts  # AsyncStorage wrapper
+│   ├── hybridRecommendationEngine.ts  # 3-tier recommendation orchestrator
+│   ├── storageService.ts  # AsyncStorage wrapper + cache cleanup
+│   └── ...                # 7 more service modules
 ├── types/                 # TypeScript type definitions
 │   └── index.ts
-└── utils/                 # Utility functions
+├── utils/                 # Pure utility functions
+│   ├── recommendationRanker.ts  # Core scoring engine (v5)
+│   └── ...                # 9 more utility modules
+├── __tests__/             # Regression test suite (npx jest)
+│   ├── scoring/           # Scoring algorithm tests
+│   ├── utils/             # Utility function tests
+│   └── data/              # Data validation tests
+└── __mocks__/             # Jest mock modules
 ```
 
 ## Getting Started
 
 ### Prerequisites
 
-- Node.js (v14 or higher)
+- Node.js (v18 or higher)
 - npm or yarn
 - Expo Go app on your mobile device (optional)
 

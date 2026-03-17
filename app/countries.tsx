@@ -1,6 +1,7 @@
 import { View, Text, StyleSheet, FlatList, TouchableOpacity } from 'react-native';
 import { router } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { LinearGradient } from 'expo-linear-gradient';
 import { cities } from '../data/cities';
 
 interface Country {
@@ -64,9 +65,33 @@ export default function CountriesScreen() {
 
   return (
     <SafeAreaView style={styles.container}>
-      <View style={styles.header}>
-        <Text style={styles.title}>Select Your Country</Text>
-        <Text style={styles.subtitle}>Choose a country to explore cities, museums, and restaurants</Text>
+      {/* Hero Section */}
+      <LinearGradient
+        colors={['#667eea', '#764ba2']}
+        start={{ x: 0, y: 0 }}
+        end={{ x: 1, y: 1 }}
+        style={styles.hero}
+      >
+        <Text style={styles.heroTitle}>Discover Authentic Experiences</Text>
+        <Text style={styles.heroSubtitle}>AI-powered recommendations for travelers</Text>
+      </LinearGradient>
+
+      {/* Stats Bar */}
+      <View style={styles.statsBar}>
+        <View style={styles.statItem}>
+          <Text style={styles.statIcon}>🌍</Text>
+          <Text style={styles.statText}>{countries.length} {countries.length === 1 ? 'Country' : 'Countries'}</Text>
+        </View>
+        <View style={styles.statDivider} />
+        <View style={styles.statItem}>
+          <Text style={styles.statIcon}>🏙️</Text>
+          <Text style={styles.statText}>{cities.length} {cities.length === 1 ? 'City' : 'Cities'}</Text>
+        </View>
+        <View style={styles.statDivider} />
+        <View style={styles.statItem}>
+          <Text style={styles.statIcon}>🍽️</Text>
+          <Text style={styles.statText}>1,200+ Restaurants</Text>
+        </View>
       </View>
 
       <FlatList
@@ -75,12 +100,6 @@ export default function CountriesScreen() {
         keyExtractor={(item) => item.code}
         contentContainerStyle={styles.listContent}
       />
-
-      <View style={styles.infoBox}>
-        <Text style={styles.infoText}>
-          More countries coming soon: UK, Spain, Germany, USA
-        </Text>
-      </View>
     </SafeAreaView>
   );
 }
@@ -90,21 +109,56 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: '#f5f5f5',
   },
-  header: {
-    backgroundColor: '#fff',
-    padding: 20,
-    borderBottomWidth: 1,
-    borderBottomColor: '#e0e0e0',
+  hero: {
+    height: 180,
+    justifyContent: 'center',
+    alignItems: 'center',
+    paddingHorizontal: 20,
   },
-  title: {
-    fontSize: 28,
+  heroTitle: {
+    fontSize: 32,
     fontWeight: '700' as any,
+    color: '#fff',
+    textAlign: 'center',
     marginBottom: 8,
   },
-  subtitle: {
+  heroSubtitle: {
     fontSize: 16,
-    color: '#666',
-    lineHeight: 22,
+    color: '#fff',
+    textAlign: 'center',
+    opacity: 0.95,
+  },
+  statsBar: {
+    flexDirection: 'row',
+    backgroundColor: '#fff',
+    paddingVertical: 16,
+    paddingHorizontal: 20,
+    justifyContent: 'space-around',
+    alignItems: 'center',
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.1,
+    shadowRadius: 4,
+    elevation: 3,
+    marginBottom: 8,
+  },
+  statItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  statIcon: {
+    fontSize: 20,
+  },
+  statText: {
+    fontSize: 13,
+    fontWeight: '600' as any,
+    color: '#333',
+  },
+  statDivider: {
+    width: 1,
+    height: 24,
+    backgroundColor: '#e0e0e0',
   },
   listContent: {
     padding: 15,
@@ -113,46 +167,36 @@ const styles = StyleSheet.create({
     backgroundColor: '#fff',
     flexDirection: 'row',
     alignItems: 'center',
-    padding: 20,
+    padding: 24,
     marginBottom: 15,
-    borderRadius: 10,
+    borderRadius: 12,
     shadowColor: '#000',
     shadowOffset: { width: 0, height: 2 },
     shadowOpacity: 0.1,
     shadowRadius: 4,
     elevation: 3,
+    minHeight: 140,
   },
   flag: {
-    fontSize: 48,
-    marginRight: 15,
+    fontSize: 64,
+    marginRight: 20,
   },
   cardContent: {
     flex: 1,
   },
   countryName: {
-    fontSize: 24,
+    fontSize: 32,
     fontWeight: '700' as any,
-    marginBottom: 5,
+    marginBottom: 8,
     color: '#333',
   },
   cityCount: {
-    fontSize: 14,
+    fontSize: 15,
     color: '#007AFF',
+    fontWeight: '600' as any,
   },
   arrow: {
-    fontSize: 24,
+    fontSize: 28,
     color: '#007AFF',
-  },
-  infoBox: {
-    backgroundColor: '#f0f8ff',
-    padding: 15,
-    margin: 15,
-    borderRadius: 10,
-  },
-  infoText: {
-    fontSize: 13,
-    color: '#666',
-    textAlign: 'center',
-    lineHeight: 18,
   },
 });

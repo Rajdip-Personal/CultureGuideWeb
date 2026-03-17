@@ -17,6 +17,88 @@
  */
 
 import { EnhancedRestaurant } from '../../types';
+import { isRestaurantOpen, WeeklyHours } from '../../utils/hoursChecker';
+
+// Standard hours templates by restaurant type (Rome)
+const STANDARD_HOURS: Record<string, WeeklyHours> = {
+  restaurant: {
+    monday: [{ open: '12:30', close: '15:00' }, { open: '19:00', close: '23:00' }],
+    tuesday: [{ open: '12:30', close: '15:00' }, { open: '19:00', close: '23:00' }],
+    wednesday: [{ open: '12:30', close: '15:00' }, { open: '19:00', close: '23:00' }],
+    thursday: [{ open: '12:30', close: '15:00' }, { open: '19:00', close: '23:00' }],
+    friday: [{ open: '12:30', close: '15:00' }, { open: '19:00', close: '23:30' }],
+    saturday: [{ open: '12:30', close: '15:00' }, { open: '19:00', close: '23:30' }],
+    sunday: [{ open: '12:30', close: '15:00' }, { open: '19:00', close: '22:30' }],
+  },
+  trattoria: {
+    monday: [{ open: '12:00', close: '15:00' }, { open: '19:00', close: '23:00' }],
+    tuesday: [{ open: '12:00', close: '15:00' }, { open: '19:00', close: '23:00' }],
+    wednesday: [{ open: '12:00', close: '15:00' }, { open: '19:00', close: '23:00' }],
+    thursday: [{ open: '12:00', close: '15:00' }, { open: '19:00', close: '23:00' }],
+    friday: [{ open: '12:00', close: '15:00' }, { open: '19:00', close: '23:30' }],
+    saturday: [{ open: '12:00', close: '15:00' }, { open: '19:00', close: '23:30' }],
+    sunday: [{ open: '12:00', close: '15:00' }],
+  },
+  pizzeria: {
+    monday: [{ open: '12:00', close: '15:00' }, { open: '18:30', close: '23:30' }],
+    tuesday: [{ open: '12:00', close: '15:00' }, { open: '18:30', close: '23:30' }],
+    wednesday: [{ open: '12:00', close: '15:00' }, { open: '18:30', close: '23:30' }],
+    thursday: [{ open: '12:00', close: '15:00' }, { open: '18:30', close: '23:30' }],
+    friday: [{ open: '12:00', close: '15:00' }, { open: '18:30', close: '00:00' }],
+    saturday: [{ open: '12:00', close: '15:00' }, { open: '18:30', close: '00:00' }],
+    sunday: [{ open: '12:00', close: '15:00' }, { open: '18:30', close: '23:00' }],
+  },
+  gelateria: {
+    monday: [{ open: '11:00', close: '23:00' }],
+    tuesday: [{ open: '11:00', close: '23:00' }],
+    wednesday: [{ open: '11:00', close: '23:00' }],
+    thursday: [{ open: '11:00', close: '23:00' }],
+    friday: [{ open: '11:00', close: '23:30' }],
+    saturday: [{ open: '10:00', close: '00:00' }],
+    sunday: [{ open: '10:00', close: '23:00' }],
+  },
+  bakery: {
+    monday: [{ open: '07:00', close: '14:00' }],
+    tuesday: [{ open: '07:00', close: '14:00' }],
+    wednesday: [{ open: '07:00', close: '14:00' }],
+    thursday: [{ open: '07:00', close: '14:00' }],
+    friday: [{ open: '07:00', close: '14:00' }],
+    saturday: [{ open: '07:30', close: '14:00' }],
+    sunday: [{ open: '08:00', close: '13:00' }],
+  },
+  patisserie: {
+    monday: [{ open: '08:00', close: '19:00' }],
+    tuesday: [{ open: '08:00', close: '19:00' }],
+    wednesday: [{ open: '08:00', close: '19:00' }],
+    thursday: [{ open: '08:00', close: '19:00' }],
+    friday: [{ open: '08:00', close: '19:00' }],
+    saturday: [{ open: '08:00', close: '19:30' }],
+    sunday: [{ open: '09:00', close: '18:00' }],
+  },
+};
+
+function getWeeklyHours(type: string, closedDay?: string): WeeklyHours {
+  const base = { ...(STANDARD_HOURS[type] || STANDARD_HOURS.restaurant) };
+  if (closedDay) {
+    (base as any)[closedDay] = 'closed';
+  }
+  return base;
+}
+
+// Closed days for Rome restaurants (commonly Sunday or Monday in Rome)
+const romeClosedDays: Record<string, string> = {
+  'rome-1': 'saturday',    // Armando al Pantheon
+  'rome-2': 'sunday',      // Da Enzo al 29
+  'rome-3': 'monday',      // Roscioli
+  'rome-5': 'monday',      // Flavio al Velavevodetto
+  'rome-7': 'sunday',      // La Tavernaccia
+  'rome-8': 'sunday',      // Trattoria Da Cesare al Casaletto
+  'rome-10': 'monday',     // Ristorante Crispi 19
+  'rome-13': 'sunday',     // Salumeria Roscioli (deli)
+  'rome-16': 'monday',     // Supplizio
+  'rome-19': 'sunday',     // Ristorante Piperno
+  'rome-20': 'monday',     // Trattoria Pennestri
+};
 
 // ============================================================================
 // SIGNATURE DISHES
@@ -561,6 +643,8 @@ export function getRomeRestaurants(): EnhancedRestaurant[] {
     const signatureDish = romeSignatureDishes[id];
     const localTip = romeLocalTips[id];
 
+    const weeklyHours = getWeeklyHours(metadata.type, romeClosedDays[id]);
+
     return {
       id,
       name: metadata.name,
@@ -570,9 +654,14 @@ export function getRomeRestaurants(): EnhancedRestaurant[] {
       priceLevel: 2, // Default to €€, adjust as needed
       cuisineTypes: metadata.cuisineTypes,
       address: metadata.address,
+      cityId: 'rome',
+      type: metadata.type,
+      isOpenNow: isRestaurantOpen(weeklyHours, new Date()),
+      famousFor: signatureDish ? [signatureDish.name] : [],
+      safeDishes: { vegetarian: [], vegan: [], glutenFree: [], dairyFree: [], nutFree: [], noBeef: [], halal: [], kosher: [] },
+      weeklyHours,
       placeId: '', // Not needed for manual curation
       imageUrl: '', // Will be populated later if needed
-      openingHours: [], // Not needed for manual curation
       distance: 0, // Will be calculated based on route
 
       // AI insights (manually curated)
@@ -590,6 +679,7 @@ export function getRomeRestaurants(): EnhancedRestaurant[] {
 
       // Route context (will be calculated by ranker)
       contextScore: 0,
+      mealType: 'lunch' as const,  // Default, will be overridden by ranker
       routeContext: {
         position: 'between',
         nearbyAttraction: '',

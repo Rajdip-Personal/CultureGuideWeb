@@ -31,6 +31,7 @@ import { getRestaurantRecommendations, getAllMealsRecommendations, reRankForCurr
 import RestaurantCard from '../../../../components/RestaurantCard';
 import RestaurantRecommendationCard from '../../../../components/RestaurantRecommendationCard';
 import EmptyState from '../../../../components/EmptyState';
+import { errorLogger, trackAction, addBreadcrumb } from '../../../../services/errorLogger';
 
 type ViewMode = 'itinerary' | 'nearby';
 
@@ -58,6 +59,7 @@ export default function RestaurantsScreen() {
   const [generationCost, setGenerationCost] = useState<number>(0);
   const [isGenerating, setIsGenerating] = useState(false);
   const [isReRanking, setIsReRanking] = useState(false);
+  const [routeSource, setRouteSource] = useState<'osrm' | 'fallback' | null>(null);
 
   // Nearby mode state (original functionality)
   const [restaurants, setRestaurants] = useState<Restaurant[]>([]);
@@ -73,11 +75,15 @@ export default function RestaurantsScreen() {
   const city = cities.find((c) => c.id === cityId);
 
   useEffect(() => {
+    trackAction('restaurants_screen_mounted', { cityId, viewMode });
+    addBreadcrumb('navigation', 'Restaurants screen opened', { cityId });
     checkItinerary();
   }, [cityId]);
 
   useEffect(() => {
     if (viewMode === 'nearby' && restaurants.length === 0) {
+      trackAction('switched_to_nearby_mode', { cityId });
+      addBreadcrumb('user_action', 'Switched to "Near You Now" tab', { cityId });
       loadNearbyRestaurants();
     }
   }, [viewMode, cityId]);
@@ -85,15 +91,34 @@ export default function RestaurantsScreen() {
   async function checkItinerary() {
     if (!cityId) {
       console.log('[RestaurantsScreen] cityId not available yet, skipping...');
+      addBreadcrumb('error', 'checkItinerary called without cityId', {}, 'warning');
       return;
     }
 
+    const startTime = Date.now();
     try {
       setItineraryLoading(true);
       const today = new Date().toISOString().split('T')[0];
       console.log('[RestaurantsScreen] Checking for itinerary - date:', today, 'cityId:', cityId);
+      addBreadcrumb('data_load', 'Checking for itinerary', { cityId, date: today });
 
-      const itinerary = await storageService.getItinerary(today, cityId);
+      let itinerary = await storageService.getItinerary(today, cityId);
+
+      // If no itinerary for today, try to find most recent one for this city
+      if (!itinerary || itinerary.attractions.length === 0) {
+        console.log('[RestaurantsScreen] No itinerary for today, checking for recent itineraries...');
+        addBreadcrumb('data_load', 'No itinerary for today, checking recent', { cityId });
+        const cityItineraries = await storageService.getAllItineraries(cityId);
+        const sortedItineraries = cityItineraries
+          .filter(it => it.attractions.length > 0)
+          .sort((a, b) => b.updatedAt - a.updatedAt); // Most recent first
+
+        if (sortedItineraries.length > 0) {
+          itinerary = sortedItineraries[0];
+          console.log('[RestaurantsScreen] Found recent itinerary from', itinerary.date);
+          addBreadcrumb('data_load', 'Using recent itinerary', { cityId, date: itinerary.date });
+        }
+      }
 
       console.log('[RestaurantsScreen] Itinerary result:', itinerary ? {
         id: itinerary.id,
@@ -106,20 +131,36 @@ export default function RestaurantsScreen() {
 
       if (itinerary && itinerary.attractions.length > 0) {
         console.log('[RestaurantsScreen] ✅ Found itinerary with', itinerary.attractions.length, 'attractions');
+        addBreadcrumb('data_load', 'Itinerary found successfully', {
+          cityId,
+          attractionCount: itinerary.attractions.length,
+          hasCoordinates: !!itinerary.attractions[0]?.coordinates
+        });
         setHasItinerary(true);
         await loadItineraryRecommendations();
       } else {
         console.log('[RestaurantsScreen] ❌ No itinerary found or empty attractions array');
+        addBreadcrumb('data_load', 'No itinerary found', { cityId }, 'warning');
         setHasItinerary(false);
-        // Auto-switch to nearby mode if no itinerary
-        setViewMode('nearby');
+        // Don't auto-switch - let user see empty state with "Create Itinerary" button
       }
     } catch (error) {
       console.error('[RestaurantsScreen] ❌ Failed to check itinerary:', error);
+      await errorLogger.captureError(error as Error, {
+        function: 'checkItinerary',
+        cityId,
+        screen: 'RestaurantsScreen',
+      }, 'error');
       setHasItinerary(false);
-      setViewMode('nearby');
+      // Don't auto-switch on error - let user stay on current tab
     } finally {
+      const duration = Date.now() - startTime;
       console.log('[RestaurantsScreen] checkItinerary finally block - setting itineraryLoading = false');
+      addBreadcrumb('performance', `checkItinerary completed in ${duration}ms`, {
+        cityId,
+        duration,
+        hasItinerary
+      });
       setItineraryLoading(false);
     }
   }
@@ -127,60 +168,164 @@ export default function RestaurantsScreen() {
   async function loadItineraryRecommendations() {
     if (!cityId) {
       console.error('[RestaurantsScreen] Cannot load recommendations: cityId is undefined');
+      await errorLogger.captureError('loadItineraryRecommendations called without cityId', {
+        function: 'loadItineraryRecommendations',
+        screen: 'RestaurantsScreen',
+      }, 'error');
       return;
     }
+
+    const startTime = Date.now();
+    let itinerary: any = null;
+    let routePath: any = null;
 
     try {
       console.log('[RestaurantsScreen] Loading itinerary recommendations with hybrid engine...');
       console.log('[RestaurantsScreen] cityId:', cityId);
+      addBreadcrumb('recommendation_engine', 'Starting recommendation load', { cityId });
       setIsGenerating(true);
 
       const today = new Date().toISOString().split('T')[0];
-      const itinerary = await storageService.getItinerary(today, cityId);
+      itinerary = await storageService.getItinerary(today, cityId);
+
+      // If no itinerary for today, use most recent one for this city
+      if (!itinerary || itinerary.attractions.length === 0) {
+        addBreadcrumb('data_load', 'No itinerary for today, fetching recent', { cityId });
+        const cityItineraries = await storageService.getAllItineraries(cityId);
+        const sortedItineraries = cityItineraries
+          .filter(it => it.attractions.length > 0)
+          .sort((a, b) => b.updatedAt - a.updatedAt);
+
+        if (sortedItineraries.length > 0) {
+          itinerary = sortedItineraries[0];
+          console.log('[RestaurantsScreen] Using recent itinerary from', itinerary.date);
+          addBreadcrumb('data_load', 'Using recent itinerary', { cityId, date: itinerary.date });
+        }
+      }
 
       if (!itinerary) {
+        addBreadcrumb('error', 'No itinerary found', { cityId }, 'warning');
         setHasItinerary(false);
         setIsGenerating(false);
         return;
       }
 
-      // Generate route path
-      const routePath = generateRoutePath(itinerary.attractions);
-      console.log('[RestaurantsScreen] Route path generated:', routePath.points.length, 'points');
+      addBreadcrumb('data_load', 'Itinerary loaded', {
+        cityId,
+        attractionCount: itinerary.attractions.length,
+        hasHotel: !!itinerary.hotelLocation,
+      });
+
+      // Generate route path (with hotel location if available)
+      try {
+        routePath = await generateRoutePath(
+          itinerary.attractions,
+          undefined,  // startLocation (for real-time navigation)
+          itinerary.hotelLocation?.coordinates  // hotel location for route start
+        );
+        console.log('[RestaurantsScreen] Route path generated:', routePath.points.length, 'points', '(source:', routePath.routeSource || 'unknown', ')');
+        setRouteSource(routePath.routeSource || null);
+        addBreadcrumb('route_generation', 'Route path generated', {
+          cityId,
+          pointCount: routePath.points.length,
+          totalDistance: routePath.totalDistance,
+          routeSource: routePath.routeSource,
+        });
+        if (itinerary.hotelLocation) {
+          console.log('[RestaurantsScreen] Using hotel as route start:', itinerary.hotelLocation.name);
+        }
+      } catch (routeError) {
+        await errorLogger.captureError(routeError as Error, {
+          function: 'loadItineraryRecommendations',
+          step: 'generateRoutePath',
+          cityId,
+          attractionCount: itinerary.attractions.length,
+        }, 'error');
+        throw routeError;
+      }
 
       // Get all meals with cross-meal deduplication
-      const result = await getAllMealsRecommendations(cityId, routePath, itinerary.attractions);
+      try {
+        const result = await getAllMealsRecommendations(cityId, routePath, itinerary.attractions);
 
-      console.log('[RestaurantsScreen] Setting recommendations in state...');
-      console.log('  Breakfast count:', result.breakfast.length);
-      console.log('  Lunch count:', result.lunch.length);
-      console.log('  Dinner count:', result.dinner.length);
+        console.log('[RestaurantsScreen] Setting recommendations in state...');
+        console.log('  Breakfast count:', result.breakfast.length);
+        console.log('  Lunch count:', result.lunch.length);
+        console.log('  Dinner count:', result.dinner.length);
 
-      setBreakfastRecs(result.breakfast);
-      setLunchRecs(result.lunch);
-      setDinnerRecs(result.dinner);
-      setGenerationSource(result.source);
-      setGenerationCost(result.cost);
+        addBreadcrumb('recommendation_engine', 'Recommendations generated', {
+          cityId,
+          breakfastCount: result.breakfast.length,
+          lunchCount: result.lunch.length,
+          dinnerCount: result.dinner.length,
+          source: result.source,
+          cost: result.cost,
+        });
 
-      console.log('[RestaurantsScreen] State updated successfully');
-      console.log('[RestaurantsScreen] Recommendations loaded via hybrid engine');
-      console.log('  Source:', result.source);
-      console.log('  Total cost: $' + result.cost.toFixed(2));
+        setBreakfastRecs(result.breakfast);
+        setLunchRecs(result.lunch);
+        setDinnerRecs(result.dinner);
+        setGenerationSource(result.source);
+        setGenerationCost(result.cost);
 
-      // Show cost notification if AI was used
-      if (result.source === 'ai' && result.cost > 0) {
-        Alert.alert(
-          '🤖 AI Recommendations Generated',
-          `Fresh recommendations generated with AI for $${result.cost.toFixed(2)}. These will be cached for 7 days to help other travelers visiting ${city?.name || 'this city'}.`,
-          [{ text: 'Got it' }]
-        );
+        if (result.cost > 0) {
+          errorLogger.trackAICost(result.cost, 'recommendation_generation', {
+            cityId,
+            source: result.source,
+            mealCount: 3,
+          });
+        }
+
+        console.log('[RestaurantsScreen] State updated successfully');
+        console.log('[RestaurantsScreen] Recommendations loaded via hybrid engine');
+        console.log('  Source:', result.source);
+        console.log('  Total cost: $' + result.cost.toFixed(2));
+
+        // Show cost notification if AI was used
+        if (result.source === 'ai' && result.cost > 0) {
+          Alert.alert(
+            '🤖 AI Recommendations Generated',
+            `Fresh recommendations generated with AI for $${result.cost.toFixed(2)}. These will be cached for 7 days to help other travelers visiting ${city?.name || 'this city'}.`,
+            [{ text: 'Got it' }]
+          );
+        }
+      } catch (recError) {
+        await errorLogger.captureError(recError as Error, {
+          function: 'loadItineraryRecommendations',
+          step: 'getAllMealsRecommendations',
+          cityId,
+          routePointCount: routePath?.points.length,
+          attractionCount: itinerary?.attractions.length,
+        }, 'error');
+        throw recError;
       }
     } catch (error: any) {
       console.error('[RestaurantsScreen] Failed to load recommendations:', error);
-      Alert.alert('Error', 'Failed to load recommendations. Switching to nearby mode.');
-      setViewMode('nearby');
+
+      // Capture detailed error
+      await errorLogger.captureError(error, {
+        function: 'loadItineraryRecommendations',
+        cityId,
+        screen: 'RestaurantsScreen',
+        hasItinerary: !!itinerary,
+        attractionCount: itinerary?.attractions?.length || 0,
+        hasRoutePath: !!routePath,
+        routePointCount: routePath?.points?.length || 0,
+        errorName: error?.name,
+        errorMessage: error?.message,
+        errorStack: error?.stack,
+      }, 'error');
+
+      Alert.alert('Error', `Failed to load recommendations: ${error.message || 'Unknown error'}. The error has been logged for investigation.`);
+      // Don't auto-switch - let user decide what to do
     } finally {
+      const duration = Date.now() - startTime;
       console.log('[RestaurantsScreen] loadItineraryRecommendations finally block - setting isGenerating = false');
+      addBreadcrumb('performance', `loadItineraryRecommendations completed in ${duration}ms`, {
+        cityId,
+        duration,
+        success: breakfastRecs.length > 0 || lunchRecs.length > 0 || dinnerRecs.length > 0,
+      });
       setIsGenerating(false);
     }
   }
@@ -401,7 +546,7 @@ export default function RestaurantsScreen() {
         <TouchableOpacity
           style={[styles.tab, viewMode === 'itinerary' && styles.tabActive]}
           onPress={() => setViewMode('itinerary')}
-          disabled={!hasItinerary}
+          activeOpacity={0.7}
         >
           <Text style={[styles.tabText, viewMode === 'itinerary' && styles.tabTextActive]}>
             Today's Route
@@ -412,6 +557,7 @@ export default function RestaurantsScreen() {
         <TouchableOpacity
           style={[styles.tab, viewMode === 'nearby' && styles.tabActive]}
           onPress={() => setViewMode('nearby')}
+          activeOpacity={0.7}
         >
           <Text style={[styles.tabText, viewMode === 'nearby' && styles.tabTextActive]}>
             Near You Now
@@ -472,6 +618,15 @@ export default function RestaurantsScreen() {
           <RefreshControl refreshing={isRefreshing} onRefresh={handleRefresh} tintColor="#007AFF" />
         }
       >
+        {/* Route quality warning */}
+        {routeSource === 'fallback' && (
+          <View style={styles.routeWarningBanner}>
+            <Text style={styles.routeWarningText}>
+              Route data limited — recommendations may be less precise
+            </Text>
+          </View>
+        )}
+
         {/* Source/Cost Badge */}
         {generationSource && (
           <View style={styles.sourceBanner}>
@@ -707,17 +862,17 @@ const styles = StyleSheet.create({
   },
   tab: {
     flex: 1,
-    paddingVertical: 14,
+    paddingVertical: 20,
     alignItems: 'center',
     justifyContent: 'center',
     position: 'relative'
   },
   tabActive: {
-    borderBottomWidth: 3,
+    borderBottomWidth: 4,
     borderBottomColor: '#007AFF'
   },
   tabText: {
-    fontSize: 15,
+    fontSize: 16,
     fontWeight: '600',
     color: '#999'
   },
@@ -777,6 +932,21 @@ const styles = StyleSheet.create({
     marginTop: 8,
     textAlign: 'center',
     paddingHorizontal: 40
+  },
+  routeWarningBanner: {
+    backgroundColor: '#FFF3CD',
+    padding: 12,
+    marginHorizontal: 16,
+    marginTop: 16,
+    marginBottom: 4,
+    borderRadius: 8,
+    borderLeftWidth: 4,
+    borderLeftColor: '#FF9500',
+  },
+  routeWarningText: {
+    fontSize: 13,
+    color: '#856404',
+    lineHeight: 18,
   },
   sourceBanner: {
     backgroundColor: '#f8f9fa',

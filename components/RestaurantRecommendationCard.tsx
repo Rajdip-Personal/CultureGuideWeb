@@ -86,6 +86,13 @@ function RestaurantRecommendationCardComponent({ recommendation, cityId }: Props
             <Text style={styles.warningBadgeText}>⚠️</Text>
           </View>
         )}
+
+        {/* AI data validation warning (dev mode only) */}
+        {__DEV__ && recommendation.validationWarning && (
+          <View style={styles.validationBadge}>
+            <Text style={styles.validationBadgeText}>⚠️ AI data unverified</Text>
+          </View>
+        )}
       </View>
 
       {/* Content */}
@@ -126,8 +133,16 @@ function RestaurantRecommendationCardComponent({ recommendation, cityId }: Props
         {/* Route fit description */}
         <View style={styles.routeFit}>
           <Text style={styles.routeFitIcon}>📍</Text>
-          <Text style={styles.routeFitText} numberOfLines={1}>
+          <Text style={styles.routeFitText} numberOfLines={2}>
             {recommendation.routeContext.routeFit}
+          </Text>
+        </View>
+
+        {/* Address for verification */}
+        <View style={styles.addressSection}>
+          <Text style={styles.addressLabel}>Address:</Text>
+          <Text style={styles.addressText} numberOfLines={2}>
+            {recommendation.address}
           </Text>
         </View>
 
@@ -171,6 +186,12 @@ function RestaurantRecommendationCardComponent({ recommendation, cityId }: Props
           <View style={styles.debugInfo}>
             <Text style={styles.debugText}>
               Score: {recommendation.contextScore} | Tourist: {recommendation.insights?.touristTrapAnalysis.score || 'N/A'} | Source: {recommendation.insights?.source || 'unknown'}
+            </Text>
+            <Text style={styles.debugText}>
+              Coords: ({recommendation.coordinates.latitude.toFixed(4)}, {recommendation.coordinates.longitude.toFixed(4)}) | Walk: {recommendation.routeContext.walkTime}min
+            </Text>
+            <Text style={styles.debugText}>
+              Nearest: {recommendation.routeContext.nearbyAttraction} ({recommendation.routeContext.position})
             </Text>
           </View>
         )}
@@ -271,6 +292,26 @@ const styles = StyleSheet.create({
     textTransform: 'uppercase',
     letterSpacing: 0.5
   },
+  validationBadge: {
+    position: 'absolute',
+    bottom: 12,
+    left: 12,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 12,
+    backgroundColor: 'rgba(255, 149, 0, 0.95)',
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.3,
+    shadowRadius: 3,
+    elevation: 3
+  },
+  validationBadgeText: {
+    fontSize: 10,
+    fontWeight: '600',
+    color: '#fff',
+    letterSpacing: 0.3
+  },
   content: {
     padding: 14
   },
@@ -365,6 +406,27 @@ const styles = StyleSheet.create({
     fontSize: 13,
     color: '#007AFF',
     fontWeight: '500'
+  },
+  addressSection: {
+    marginBottom: 10,
+    paddingVertical: 6,
+    paddingHorizontal: 10,
+    backgroundColor: '#f9f9f9',
+    borderRadius: 6,
+    borderLeftWidth: 2,
+    borderLeftColor: '#666'
+  },
+  addressLabel: {
+    fontSize: 10,
+    fontWeight: '600',
+    color: '#999',
+    textTransform: 'uppercase',
+    marginBottom: 3
+  },
+  addressText: {
+    fontSize: 12,
+    color: '#333',
+    lineHeight: 16
   },
   dishSection: {
     marginBottom: 10,

@@ -2,10 +2,10 @@
  * Location Service
  *
  * Handles GPS location, permissions, and distance calculations.
- * Uses expo-location for cross-platform location services.
+ * Uses expo-location on native, browser Geolocation API on web.
  */
 
-import * as Location from 'expo-location';
+import { Platform } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { API_CONFIG } from '../config/api';
 
@@ -26,6 +26,14 @@ export interface LocationResult {
  */
 export async function requestLocationPermission(): Promise<boolean> {
   try {
+    if (Platform.OS === 'web') {
+      if (navigator.permissions) {
+        const result = await navigator.permissions.query({ name: 'geolocation' as PermissionName });
+        return result.state !== 'denied';
+      }
+      return true; // Will prompt on getCurrentPosition
+    }
+    const Location = await import('expo-location');
     const { status } = await Location.requestForegroundPermissionsAsync();
     return status === 'granted';
   } catch (error) {
@@ -41,7 +49,11 @@ export async function requestLocationPermission(): Promise<boolean> {
  */
 export async function getCurrentLocation(): Promise<LocationResult | null> {
   try {
-    // Check permission status
+    if (Platform.OS === 'web') {
+      return await getWebLocation();
+    }
+
+    const Location = await import('expo-location');
     const { status } = await Location.getForegroundPermissionsAsync();
 
     if (status !== 'granted') {
@@ -81,6 +93,35 @@ export async function getCurrentLocation(): Promise<LocationResult | null> {
 
     return null;
   }
+}
+
+/**
+ * Browser Geolocation API helper
+ */
+function getWebLocation(): Promise<LocationResult | null> {
+  return new Promise((resolve) => {
+    if (!navigator.geolocation) {
+      console.log('Browser geolocation not available');
+      resolve(null);
+      return;
+    }
+    navigator.geolocation.getCurrentPosition(
+      (position) => {
+        resolve({
+          coords: {
+            latitude: position.coords.latitude,
+            longitude: position.coords.longitude,
+          },
+          timestamp: Date.now(),
+        });
+      },
+      (error) => {
+        console.error('Web geolocation error:', error.message);
+        resolve(null);
+      },
+      { timeout: 10000, enableHighAccuracy: false }
+    );
+  });
 }
 
 /**

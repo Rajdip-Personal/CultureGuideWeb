@@ -1,26 +1,152 @@
-import { ItineraryAttraction, RoutePath, RoutePoint } from '../types';
+import { Platform } from 'react-native';
+import { ItineraryAttraction, RoutePath, RoutePoint, OSRMRoute } from '../types';
+import { errorLogger } from '../services/errorLogger';
+import { storageService } from '../services/storageService';
 
 /**
  * Route Path Generator
  *
- * Generates a route path from daily itinerary with transit points every 300m.
+ * Generates a route path from daily itinerary.
+ * Uses OSRM (Open Source Routing Machine) for realistic walking routes when available,
+ * with fallback to straight-line interpolation with transit points every 300m.
  * This enables restaurant discovery along the entire route, not just at attractions.
  */
 
 const TRANSIT_POINT_INTERVAL = 300; // meters
 const MAX_TRANSIT_POINTS_PER_SEGMENT = 10; // Prevent excessive API calls for very long distances
+const OSRM_TIMEOUT_MS = 5000; // 5 second timeout for OSRM API
+
+/**
+ * Fetch route from OSRM API
+ * Returns realistic walking route with waypoints
+ * NOTE: OSRM uses [lon, lat] order (opposite of our app's [lat, lon])
+ */
+export async function fetchOSRMRoute(
+  attractions: ItineraryAttraction[]
+): Promise<RoutePath | null> {
+  try {
+    // Need at least 2 points for a route
+    if (attractions.length < 2) {
+      return null;
+    }
+
+    // Build coordinates: "lon1,lat1;lon2,lat2;..." (NOTE: lon,lat order!)
+    const coords = attractions
+      .map(a => `${a.coordinates!.longitude},${a.coordinates!.latitude}`)
+      .join(';');
+
+    const url = `http://router.project-osrm.org/route/v1/foot/${coords}?overview=full&geometries=geojson`;
+
+    console.log('[routePathGenerator] Calling OSRM for', attractions.length, 'attractions');
+
+    // Fetch with timeout
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), OSRM_TIMEOUT_MS);
+
+    const response = await fetch(url, {
+      signal: controller.signal
+    });
+    clearTimeout(timeoutId);
+
+    if (!response.ok) {
+      const msg = `OSRM HTTP error: ${response.status}`;
+      console.log('[routePathGenerator]', msg);
+      errorLogger.captureError(new Error(msg), { status: response.status, url }, 'warning');
+      return null;
+    }
+
+    const data: OSRMRoute = await response.json();
+
+    if (data.code !== 'Ok' || !data.routes?.[0]) {
+      const msg = `OSRM returned error: ${data.code}`;
+      console.log('[routePathGenerator]', msg);
+      errorLogger.captureError(new Error(msg), { code: data.code, url }, 'warning');
+      return null;
+    }
+
+    const route = data.routes[0];
+    console.log('[routePathGenerator] OSRM returned', route.geometry.coordinates.length, 'waypoints');
+
+    // Convert GeoJSON coordinates to RoutePoint[]
+    const points: RoutePoint[] = route.geometry.coordinates.map((coord: [number, number], idx: number) => ({
+      coordinates: {
+        latitude: coord[1],  // GeoJSON is [lon, lat]
+        longitude: coord[0]
+      },
+      attractionId: findNearestAttractionId(coord, attractions),
+      type: idx === 0 ? 'start' : (idx === route.geometry.coordinates.length - 1 ? 'end' : 'transit')
+    }));
+
+    return {
+      points,
+      totalDistance: route.distance,  // meters
+      estimatedDuration: Math.round(route.duration / 60)  // seconds → minutes
+    };
+  } catch (error: any) {
+    const msg = error.message || 'Unknown error';
+    console.log('[routePathGenerator] OSRM failed:', msg);
+    errorLogger.captureError(error instanceof Error ? error : new Error(msg), { phase: 'osrm_fetch' }, 'warning');
+    return null;
+  }
+}
+
+/**
+ * Find the nearest attraction ID for a coordinate
+ * Used by OSRM route conversion to associate waypoints with attractions
+ */
+function findNearestAttractionId(
+  coord: [number, number], // [lon, lat] format from OSRM
+  attractions: ItineraryAttraction[]
+): string {
+  const point = { latitude: coord[1], longitude: coord[0] };
+
+  let nearestId = attractions[0].id;
+  let minDistance = Infinity;
+
+  for (const attraction of attractions) {
+    if (!attraction.coordinates) continue;
+
+    const distance = calculateDistance(point, attraction.coordinates);
+    if (distance < minDistance) {
+      minDistance = distance;
+      nearestId = attraction.id;
+    }
+  }
+
+  return nearestId;
+}
+
+/**
+ * Calculate total straight-line distance for route
+ * Used by routing profile detector to calculate detour ratio
+ */
+export function getTotalStraightLineDistance(
+  attractions: ItineraryAttraction[]
+): number {
+  let total = 0;
+
+  for (let i = 0; i < attractions.length - 1; i++) {
+    if (!attractions[i].coordinates || !attractions[i + 1].coordinates) {
+      continue;
+    }
+    total += calculateDistance(attractions[i].coordinates!, attractions[i + 1].coordinates!);
+  }
+
+  return total;
+}
 
 /**
  * Generate a complete route path from itinerary attractions
- * Includes attraction points + transit points every 300m between them
+ * Uses OSRM for realistic walking routes, falls back to straight-line interpolation
  *
  * @param attractions - List of itinerary attractions
  * @param startLocation - Optional starting location (e.g., current GPS position). If provided, route starts here.
  */
-export function generateRoutePath(
+export async function generateRoutePath(
   attractions: ItineraryAttraction[],
-  startLocation?: { latitude: number; longitude: number }
-): RoutePath {
+  startLocation?: { latitude: number; longitude: number },
+  hotelLocation?: { latitude: number; longitude: number }
+): Promise<RoutePath> {
   console.log('[routePathGenerator] Generating route path for', attractions.length, 'attractions');
   if (startLocation) {
     console.log('[routePathGenerator] Using custom start location:', startLocation);
@@ -42,6 +168,66 @@ export function generateRoutePath(
 
   // Sort by time (if available)
   let sorted = sortAttractionsByTime(validAttractions);
+
+  // Priority: startLocation (GPS) > hotelLocation > first attraction
+  // If hotel provided (and no current GPS), prepend as route start point
+  if (hotelLocation && !startLocation) {
+    console.log('[routePathGenerator] Using hotel as route start point');
+    const hotelAttraction: ItineraryAttraction = {
+      id: 'hotel-start',
+      name: 'Hotel (Start)',
+      estimatedTime: sorted[0]?.estimatedTime || '',
+      estimatedDuration: 0,
+      isPlaceholder: false,
+      coordinates: hotelLocation
+    };
+    sorted = [hotelAttraction, ...sorted];
+  }
+
+  // If startLocation provided (current GPS), create a synthetic "start" attraction
+  // This takes priority over hotel location for real-time navigation
+  if (startLocation) {
+    const startAttraction: ItineraryAttraction = {
+      id: 'current-location',
+      name: 'Current Location',
+      estimatedTime: sorted[0]?.estimatedTime || '',
+      estimatedDuration: 0,
+      isPlaceholder: false,
+      coordinates: startLocation
+    };
+    sorted = [startAttraction, ...sorted];
+  }
+
+  // Try OSRM first for realistic walking routes (with caching)
+  if (sorted.length >= 2) {
+    const cacheKey = generateOSRMCacheKey('route', sorted);
+
+    // Check cache first
+    const cached = await getCachedOSRMRoute(cacheKey);
+    if (cached) {
+      console.log('[routePathGenerator] Using cached OSRM route');
+      return cached;
+    }
+
+    const osrmRoute = await fetchOSRMRoute(sorted);
+    if (osrmRoute) {
+      console.log('[routePathGenerator] Using OSRM route');
+      osrmRoute.routeSource = 'osrm';
+      // Cache for offline use
+      await cacheOSRMRoute(cacheKey, osrmRoute);
+      return osrmRoute;
+    }
+
+    // OSRM failed — try stale cache as fallback
+    const staleRoute = await getCachedOSRMRoute(cacheKey, true);
+    if (staleRoute) {
+      console.log('[routePathGenerator] Using stale cached OSRM route (offline fallback)');
+      return staleRoute;
+    }
+  }
+
+  // Fall back to existing straight-line logic
+  console.log('[routePathGenerator] Falling back to straight-line interpolation');
 
   // If startLocation provided, create a synthetic "start" attraction
   if (startLocation) {
@@ -111,7 +297,8 @@ export function generateRoutePath(
   return {
     points,
     totalDistance,
-    estimatedDuration: Math.round(totalDuration)
+    estimatedDuration: Math.round(totalDuration),
+    routeSource: 'fallback'
   };
 }
 
@@ -383,7 +570,32 @@ export async function generateRouteFromCurrentLocation(
   locationError?: string;
 }> {
   try {
-    // Import expo-location dynamically
+    if (Platform.OS === 'web') {
+      // Web: use browser geolocation
+      const location = await new Promise<{ latitude: number; longitude: number } | null>((resolve) => {
+        if (!navigator.geolocation) { resolve(null); return; }
+        navigator.geolocation.getCurrentPosition(
+          (pos) => resolve({ latitude: pos.coords.latitude, longitude: pos.coords.longitude }),
+          () => resolve(null),
+          { timeout: 2000, enableHighAccuracy: false }
+        );
+      });
+
+      if (location) {
+        return {
+          routePath: await generateRoutePath(attractions, location),
+          startedFromLocation: true
+        };
+      }
+
+      return {
+        routePath: await generateRoutePath(attractions),
+        startedFromLocation: false,
+        locationError: 'Web geolocation unavailable'
+      };
+    }
+
+    // Native: Import expo-location dynamically
     const Location = await import('expo-location');
 
     // Request location permission
@@ -392,30 +604,30 @@ export async function generateRouteFromCurrentLocation(
     if (status !== 'granted') {
       console.log('[routePathGenerator] Location permission denied');
       return {
-        routePath: generateRoutePath(attractions), // Fallback to first attraction
+        routePath: await generateRoutePath(attractions), // Fallback to first attraction
         startedFromLocation: false,
         locationError: 'Permission denied'
       };
     }
 
     // Get current location with 2-second timeout
-    const location = await Promise.race([
+    const nativeLocation = await Promise.race([
       Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced }),
       new Promise<null>((_, reject) =>
         setTimeout(() => reject(new Error('Timeout')), 2000)
       )
     ]);
 
-    if (!location) {
+    if (!nativeLocation) {
       throw new Error('Location timeout');
     }
 
-    console.log('[routePathGenerator] Using current location:', location.coords);
+    console.log('[routePathGenerator] Using current location:', nativeLocation.coords);
 
     return {
-      routePath: generateRoutePath(attractions, {
-        latitude: location.coords.latitude,
-        longitude: location.coords.longitude
+      routePath: await generateRoutePath(attractions, {
+        latitude: nativeLocation.coords.latitude,
+        longitude: nativeLocation.coords.longitude
       }),
       startedFromLocation: true
     };
@@ -424,9 +636,68 @@ export async function generateRouteFromCurrentLocation(
     console.warn('[routePathGenerator] Location fetch failed:', error);
 
     return {
-      routePath: generateRoutePath(attractions), // Fallback to first attraction
+      routePath: await generateRoutePath(attractions), // Fallback to first attraction
       startedFromLocation: false,
       locationError: error instanceof Error ? error.message : 'Unknown error'
     };
+  }
+}
+
+// ==================== OSRM ROUTE CACHING ====================
+
+const OSRM_CACHE_TTL_DAYS = 30;
+
+/**
+ * Generate a deterministic cache key for an OSRM route based on city and attraction coordinates.
+ */
+export function generateOSRMCacheKey(cityId: string, attractions: ItineraryAttraction[]): string {
+  const coordStr = attractions
+    .filter(a => a.coordinates)
+    .map(a => `${a.coordinates!.latitude.toFixed(5)},${a.coordinates!.longitude.toFixed(5)}`)
+    .join(';');
+
+  // Simple hash of the coordinate string
+  let hash = 0;
+  for (let i = 0; i < coordStr.length; i++) {
+    const char = coordStr.charCodeAt(i);
+    hash = ((hash << 5) - hash) + char;
+    hash = hash & hash;
+  }
+  const hashStr = Math.abs(hash).toString(36);
+
+  return `@culture_guide:osrm_route:${cityId}:${hashStr}`;
+}
+
+/**
+ * Cache an OSRM route result with a 30-day TTL.
+ */
+export async function cacheOSRMRoute(key: string, route: RoutePath): Promise<void> {
+  const now = Date.now();
+  const data = {
+    route,
+    cachedAt: now,
+    expiresAt: now + OSRM_CACHE_TTL_DAYS * 24 * 60 * 60 * 1000,
+  };
+  await storageService.setItem(key, JSON.stringify(data));
+}
+
+/**
+ * Get a cached OSRM route if it exists.
+ * @param allowStale - If true, return expired cache (for offline fallback)
+ */
+export async function getCachedOSRMRoute(key: string, allowStale: boolean = false): Promise<RoutePath | null> {
+  try {
+    const raw = await storageService.getItem(key);
+    if (!raw) return null;
+
+    const data = JSON.parse(raw);
+    if (!data.route) return null;
+
+    const isExpired = data.expiresAt && data.expiresAt < Date.now();
+    if (isExpired && !allowStale) return null;
+
+    return data.route;
+  } catch {
+    return null;
   }
 }

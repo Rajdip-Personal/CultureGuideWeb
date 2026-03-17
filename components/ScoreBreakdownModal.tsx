@@ -1,8 +1,9 @@
 /**
- * Score Breakdown Modal
+ * Score Breakdown Modal (v4)
  *
  * Displays detailed breakdown of restaurant context score.
- * Shows: Quality (30pts) + Authenticity (25pts) + Convenience (25pts) + Timing (15pts) + Curation (5pts)
+ * v4: Quality (25pts) + Authenticity (20pts) + Convenience (43pts) + Timing (15pts) + Curation (5pts) + Accessibility (2pts)
+ * Total: 0-110 pts (convenience is now 39% of total to emphasize walkability)
  */
 
 import React from 'react';
@@ -19,12 +20,12 @@ import {
 import { EnhancedRestaurant } from '../types';
 
 interface ScoreBreakdown {
-  quality: number;      // 0-30
-  authenticity: number; // 0-25
-  convenience: number;  // 0-25
+  quality: number;      // 0-25 (v4: reduced from 30)
+  authenticity: number; // 0-20 (v4: reduced from 25)
+  convenience: number;  // 0-43 (v4: increased from 33, now 39% of total)
   timing: number;       // 0-15
   curation: number;     // 0-5
-  total: number;        // 0-100
+  total: number;        // 0-110 (v4: increased from 100)
 }
 
 interface Props {
@@ -129,54 +130,54 @@ export default function ScoreBreakdownModal({
                 </Text>
               </View>
 
-              {/* Total Score */}
+              {/* Total Score (v4: max 110) */}
               <View style={styles.totalScoreSection}>
                 <View style={styles.totalScoreHeader}>
                   <Text style={styles.totalScoreLabel}>Total Score</Text>
                   <Text style={styles.totalScoreValue}>
-                    {scoreBreakdown.total}/100
+                    {scoreBreakdown.total}/110
                   </Text>
                 </View>
                 <ProgressBar
                   value={scoreBreakdown.total}
-                  maxValue={100}
+                  maxValue={110}
                   color="#007AFF"
                 />
                 <Text style={styles.totalScorePercentage}>
-                  {Math.round((scoreBreakdown.total / 100) * 100)}%
+                  {Math.round((scoreBreakdown.total / 110) * 100)}%
                 </Text>
               </View>
 
-              {/* Score Components */}
+              {/* Score Components (v4: updated max points) */}
               <View style={styles.componentsSection}>
-                {/* Quality */}
+                {/* Quality (v4: max 25, was 30) */}
                 <ScoreComponent
                   label="Quality"
-                  maxPoints={30}
+                  maxPoints={25}
                   currentPoints={scoreBreakdown.quality}
                   explanation={`${restaurant.rating.toFixed(1)}★ rating with ${restaurant.reviewCount.toLocaleString()} reviews`}
                   color="#007AFF"
                 />
 
-                {/* Authenticity */}
+                {/* Authenticity (v4: max 20, was 25) */}
                 <ScoreComponent
                   label="Authenticity"
-                  maxPoints={25}
+                  maxPoints={20}
                   currentPoints={scoreBreakdown.authenticity}
                   explanation={getAuthenticityExplanation(restaurant.insights?.touristTrapAnalysis.score)}
                   color="#007AFF"
                 />
 
-                {/* Convenience */}
+                {/* Convenience (v4: max 43, was 25 - now 39% of total) */}
                 <ScoreComponent
                   label="Convenience"
-                  maxPoints={25}
+                  maxPoints={43}
                   currentPoints={scoreBreakdown.convenience}
                   explanation={`${restaurant.routeContext.walkTime} min walk from your route`}
                   color="#007AFF"
                 />
 
-                {/* Timing */}
+                {/* Timing (unchanged at max 15) */}
                 <ScoreComponent
                   label="Timing"
                   maxPoints={15}
@@ -185,7 +186,7 @@ export default function ScoreBreakdownModal({
                   color="#007AFF"
                 />
 
-                {/* Curation */}
+                {/* Curation (unchanged at max 5) */}
                 <ScoreComponent
                   label="Curation"
                   maxPoints={5}
@@ -195,10 +196,10 @@ export default function ScoreBreakdownModal({
                 />
               </View>
 
-              {/* Footer note */}
+              {/* Footer note (v4: updated to mention accessibility bonus) */}
               <View style={styles.footer}>
                 <Text style={styles.footerText}>
-                  Higher scores indicate better match for your itinerary
+                  Higher scores indicate better match for your itinerary. Accessibility bonus (+2 pts for no reservation required) included in total.
                 </Text>
               </View>
             </Animated.View>

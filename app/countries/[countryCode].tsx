@@ -68,11 +68,14 @@ const styles = StyleSheet.create({
     borderBottomColor: '#e0e0e0',
   },
   backButton: {
-    marginBottom: 10,
+    marginBottom: 12,
+    padding: 8,
+    marginLeft: -8,
   },
   backText: {
     color: '#007AFF',
-    fontSize: 16,
+    fontSize: 17,
+    fontWeight: '600' as any,
   },
   title: {
     fontSize: 28,

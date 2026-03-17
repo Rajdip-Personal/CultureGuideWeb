@@ -1,22 +1,85 @@
 /**
  * Venice Restaurant Curation
  *
- * Manually curated restaurants for Venice with signature dishes,
- * local tips, and coordinates.
- *
- * Target: 20-40 establishments covering:
+ * 15 manually curated restaurants covering:
  * - Bacari (Venetian wine bars with cicchetti)
- * - Seafood restaurants
- * - Traditional Venetian cuisine
+ * - Seafood restaurants / Osterie
+ * - Traditional Venetian trattorias
  * - Gelaterias
  *
- * Structure:
- * - veniceSignatureDishes: What each place is famous for
- * - veniceLocalTips: Practical advice (reservations, timing, ordering)
- * - veniceRestaurantMetadata: Full details (coordinates, ratings, etc.)
+ * Neighborhoods: San Polo, Dorsoduro, Castello, Cannaregio, San Marco (selective)
  */
 
 import { EnhancedRestaurant } from '../../types';
+import { isRestaurantOpen, WeeklyHours } from '../../utils/hoursChecker';
+
+// Standard hours templates by restaurant type (Venice)
+const STANDARD_HOURS: Record<string, WeeklyHours> = {
+  bacaro: {
+    monday: [{ open: '10:00', close: '14:30' }, { open: '17:30', close: '21:00' }],
+    tuesday: [{ open: '10:00', close: '14:30' }, { open: '17:30', close: '21:00' }],
+    wednesday: [{ open: '10:00', close: '14:30' }, { open: '17:30', close: '21:00' }],
+    thursday: [{ open: '10:00', close: '14:30' }, { open: '17:30', close: '21:00' }],
+    friday: [{ open: '10:00', close: '14:30' }, { open: '17:30', close: '21:30' }],
+    saturday: [{ open: '10:00', close: '14:30' }, { open: '17:30', close: '21:30' }],
+    sunday: [{ open: '10:00', close: '14:30' }],
+  },
+  osteria: {
+    monday: [{ open: '12:00', close: '14:30' }, { open: '19:00', close: '22:30' }],
+    tuesday: [{ open: '12:00', close: '14:30' }, { open: '19:00', close: '22:30' }],
+    wednesday: [{ open: '12:00', close: '14:30' }, { open: '19:00', close: '22:30' }],
+    thursday: [{ open: '12:00', close: '14:30' }, { open: '19:00', close: '22:30' }],
+    friday: [{ open: '12:00', close: '14:30' }, { open: '19:00', close: '23:00' }],
+    saturday: [{ open: '12:00', close: '14:30' }, { open: '19:00', close: '23:00' }],
+    sunday: [{ open: '12:00', close: '14:30' }, { open: '19:00', close: '22:00' }],
+  },
+  restaurant: {
+    monday: [{ open: '12:00', close: '15:00' }, { open: '19:00', close: '22:30' }],
+    tuesday: [{ open: '12:00', close: '15:00' }, { open: '19:00', close: '22:30' }],
+    wednesday: [{ open: '12:00', close: '15:00' }, { open: '19:00', close: '22:30' }],
+    thursday: [{ open: '12:00', close: '15:00' }, { open: '19:00', close: '22:30' }],
+    friday: [{ open: '12:00', close: '15:00' }, { open: '19:00', close: '23:00' }],
+    saturday: [{ open: '12:00', close: '15:00' }, { open: '19:00', close: '23:00' }],
+    sunday: [{ open: '12:00', close: '15:00' }, { open: '19:00', close: '22:00' }],
+  },
+  trattoria: {
+    monday: [{ open: '12:00', close: '14:30' }, { open: '19:00', close: '22:00' }],
+    tuesday: [{ open: '12:00', close: '14:30' }, { open: '19:00', close: '22:00' }],
+    wednesday: [{ open: '12:00', close: '14:30' }, { open: '19:00', close: '22:00' }],
+    thursday: [{ open: '12:00', close: '14:30' }, { open: '19:00', close: '22:00' }],
+    friday: [{ open: '12:00', close: '14:30' }, { open: '19:00', close: '22:30' }],
+    saturday: [{ open: '12:00', close: '14:30' }, { open: '19:00', close: '22:30' }],
+    sunday: [{ open: '12:00', close: '14:30' }],
+  },
+  gelateria: {
+    monday: [{ open: '11:00', close: '22:00' }],
+    tuesday: [{ open: '11:00', close: '22:00' }],
+    wednesday: [{ open: '11:00', close: '22:00' }],
+    thursday: [{ open: '11:00', close: '22:00' }],
+    friday: [{ open: '11:00', close: '23:00' }],
+    saturday: [{ open: '10:00', close: '23:00' }],
+    sunday: [{ open: '10:00', close: '22:00' }],
+  },
+};
+
+function getWeeklyHours(type: string, closedDay?: string): WeeklyHours {
+  const base = { ...(STANDARD_HOURS[type] || STANDARD_HOURS.restaurant) };
+  if (closedDay) {
+    (base as any)[closedDay] = 'closed';
+  }
+  return base;
+}
+
+// Closed days for Venice restaurants
+const veniceClosedDays: Record<string, string> = {
+  'venice-1': 'sunday',     // All'Arco
+  'venice-3': 'monday',     // Osteria alle Testiere
+  'venice-5': 'tuesday',    // Osteria ai 4 Feri
+  'venice-8': 'tuesday',    // Dalla Marisa
+  'venice-9': 'wednesday',  // Corte Sconta
+  'venice-10': 'monday',    // Trattoria Antiche Carampane
+  'venice-12': 'monday',    // Osteria al Timon
+};
 
 // ============================================================================
 // SIGNATURE DISHES
@@ -27,27 +90,90 @@ export const veniceSignatureDishes: Record<string, {
   price: string;
   description?: string;
 }> = {
-  // === BACARI (WINE BARS) ===
+  // BACARI
   'venice-1': {
     name: 'Cicchetti Platter',
     price: '€12',
-    description: 'Venetian small plates with wine'
+    description: 'Venetian small plates with wine — daily-changing selection'
   },
-
   'venice-2': {
     name: 'Baccalà Mantecato',
     price: '€4',
-    description: 'Creamed salt cod on bread'
+    description: 'Creamed salt cod on bread — the classic cicchetto'
   },
-
-  'venice-3': {
+  'venice-4': {
+    name: 'Cicchetti & Ombra',
+    price: '€8',
+    description: 'Crostini with toppings + glass of house wine'
+  },
+  'venice-6': {
     name: 'Sarde in Saor',
     price: '€5',
-    description: 'Sweet and sour sardines, traditional Venetian'
+    description: 'Sweet and sour sardines — traditional Venetian recipe since 1462'
   },
 
-  // Add more as you research...
-  // 'venice-4': { ... }
+  // SEAFOOD / OSTERIE
+  'venice-3': {
+    name: 'Spaghetti alle Vongole',
+    price: '€24',
+    description: 'Fresh clam pasta with white wine — only 22 seats'
+  },
+  'venice-5': {
+    name: 'Seppie in Nero',
+    price: '€18',
+    description: 'Cuttlefish in its own ink with polenta'
+  },
+  'venice-9': {
+    name: 'Fritto Misto',
+    price: '€22',
+    description: 'Mixed fried seafood — light and perfectly crispy'
+  },
+  'venice-10': {
+    name: 'Risotto di Pesce',
+    price: '€20',
+    description: 'Seafood risotto with daily catch from Rialto Market'
+  },
+
+  // TRADITIONAL VENETIAN
+  'venice-7': {
+    name: 'Bigoli in Salsa',
+    price: '€14',
+    description: 'Thick pasta with anchovy and onion sauce'
+  },
+  'venice-8': {
+    name: 'Set Menu (no choice)',
+    price: '€18',
+    description: 'Home-style Venetian cooking — the cook decides what you eat'
+  },
+  'venice-11': {
+    name: 'Fegato alla Veneziana',
+    price: '€16',
+    description: 'Venetian-style liver with onions — the classic'
+  },
+  'venice-12': {
+    name: 'Risotto al Nero di Seppia',
+    price: '€16',
+    description: 'Squid ink risotto along the canal'
+  },
+
+  // PIZZA / BAKERY
+  'venice-13': {
+    name: 'Pizza al Taglio',
+    price: '€4',
+    description: 'Roman-style pizza by the slice — rare good pizza in Venice'
+  },
+
+  // GELATO
+  'venice-14': {
+    name: 'Pistachio Gelato',
+    price: '€3.50',
+    description: 'Artisan gelato with natural ingredients — no artificial colors'
+  },
+  'venice-15': {
+    name: 'Gianduiotto',
+    price: '€3.50',
+    description: 'Hazelnut-chocolate gelato on the Zattere waterfront'
+  },
 };
 
 // ============================================================================
@@ -55,14 +181,21 @@ export const veniceSignatureDishes: Record<string, {
 // ============================================================================
 
 export const veniceLocalTips: Record<string, string> = {
-  'venice-1': 'Standing room only. Arrive early evening (6-7pm) before dinner rush.',
-
-  'venice-2': 'Cash only. Order at bar, eat standing. Traditional Venetian way.',
-
-  'venice-3': 'Reservations essential for dinner. Walk-ins ok for lunch.',
-
-  // Add more as you research...
-  // 'venice-4': '...'
+  'venice-1': 'Standing room only. Arrive 10:30am when Rialto Market vendors stop for breakfast. Closed Sunday.',
+  'venice-2': 'Cash only. Order at bar, eat standing. The baccalà mantecato is the best in Venice.',
+  'venice-3': 'Only 22 seats — book 1-2 months ahead for April. Two seatings: 12:15 and 19:00. Worth the effort.',
+  'venice-4': 'Hidden down a narrow alley in Dorsoduro. Ask for the daily specials on the board. Cash preferred.',
+  'venice-5': 'Popular with locals in Dorsoduro. No reservations — arrive at noon sharp for lunch.',
+  'venice-6': 'The oldest bacaro in Venice (1462). Cash only, standing room. Try the sarde in saor.',
+  'venice-7': 'Simple, honest Venetian cooking. No frills, just good food. Popular with gondoliers for lunch.',
+  'venice-8': 'No menu — Marisa cooks what she bought at the market. Lunch only on most days. Cash only.',
+  'venice-9': 'Hidden courtyard in Castello. Book 1-2 weeks ahead. The fritto misto is legendary.',
+  'venice-10': 'Near Rialto but not touristy — locals know to come here. Book for dinner, lunch walk-in ok.',
+  'venice-11': 'Canal-side tables available. Try the liver if you\'re adventurous — it\'s their specialty.',
+  'venice-12': 'Canalside bar in Cannaregio. The squid ink risotto is excellent. Lively evening atmosphere.',
+  'venice-13': 'Rare good pizza option in Venice. Quick, cheap, and near Rialto. Great for a fast lunch.',
+  'venice-14': 'Near Campo Santo Stefano. Natural ingredients only — look for the covered metal containers (a sign of quality).',
+  'venice-15': 'On the Zattere waterfront with views of Giudecca. The gianduiotto is legendary.',
 };
 
 // ============================================================================
@@ -78,29 +211,62 @@ export const veniceRestaurantMetadata: Record<string, {
   cuisineTypes: string[];
   rating: number;
   reviewCount: number;
+  priceLevel: number;
+  reservationRequired?: 'none' | 'recommended' | 'essential';
+  reservationLeadDays?: number;
+  reservationNotes?: string;
 }> = {
+  // === BACARI (Wine bars with cicchetti) ===
   'venice-1': {
-    name: 'All\'Arco',
+    name: "All'Arco",
     address: 'San Polo, 436, 30125 Venezia',
     coordinates: { latitude: 45.4380, longitude: 12.3358 },
-    neighborhood: 'San Polo (Rialto)',
+    neighborhood: 'San Polo',
     type: 'bacaro',
     cuisineTypes: ['Venetian', 'Wine Bar', 'Cicchetti'],
     rating: 4.6,
-    reviewCount: 2100
+    reviewCount: 2100,
+    priceLevel: 1,
+    reservationRequired: 'none'
   },
-
   'venice-2': {
     name: 'Cantina Do Spade',
     address: 'San Polo, 860, 30125 Venezia',
     coordinates: { latitude: 45.4382, longitude: 12.3345 },
-    neighborhood: 'San Polo (Rialto)',
+    neighborhood: 'San Polo',
     type: 'bacaro',
     cuisineTypes: ['Venetian', 'Wine Bar', 'Cicchetti'],
     rating: 4.3,
-    reviewCount: 3800
+    reviewCount: 3800,
+    priceLevel: 1,
+    reservationRequired: 'none'
+  },
+  'venice-4': {
+    name: 'Cantinone Già Schiavi',
+    address: 'Dorsoduro, 992, 30123 Venezia',
+    coordinates: { latitude: 45.4316, longitude: 12.3273 },
+    neighborhood: 'Dorsoduro',
+    type: 'bacaro',
+    cuisineTypes: ['Venetian', 'Wine Bar', 'Cicchetti'],
+    rating: 4.5,
+    reviewCount: 1600,
+    priceLevel: 1,
+    reservationRequired: 'none'
+  },
+  'venice-6': {
+    name: 'Cantina Do Mori',
+    address: 'San Polo, 429, 30125 Venezia',
+    coordinates: { latitude: 45.4381, longitude: 12.3355 },
+    neighborhood: 'San Polo',
+    type: 'bacaro',
+    cuisineTypes: ['Venetian', 'Wine Bar', 'Cicchetti'],
+    rating: 4.2,
+    reviewCount: 4200,
+    priceLevel: 1,
+    reservationRequired: 'none'
   },
 
+  // === SEAFOOD / OSTERIE ===
   'venice-3': {
     name: 'Osteria alle Testiere',
     address: 'Calle del Mondo Novo, 5801, 30122 Venezia',
@@ -109,254 +275,201 @@ export const veniceRestaurantMetadata: Record<string, {
     type: 'osteria',
     cuisineTypes: ['Venetian', 'Seafood'],
     rating: 4.7,
-    reviewCount: 1900
+    reviewCount: 1900,
+    priceLevel: 3,
+    reservationRequired: 'essential',
+    reservationLeadDays: 30,
+    reservationNotes: 'Book 1-2 months ahead for April. Only 22 seats.'
+  },
+  'venice-5': {
+    name: 'Osteria ai 4 Feri',
+    address: 'Calle Lunga San Barnaba, 2754/A, 30123 Venezia',
+    coordinates: { latitude: 45.4320, longitude: 12.3270 },
+    neighborhood: 'Dorsoduro',
+    type: 'osteria',
+    cuisineTypes: ['Venetian', 'Seafood'],
+    rating: 4.5,
+    reviewCount: 1200,
+    priceLevel: 2,
+    reservationRequired: 'recommended'
+  },
+  'venice-9': {
+    name: 'Corte Sconta',
+    address: 'Calle del Pestrin, 3886, 30122 Venezia',
+    coordinates: { latitude: 45.4345, longitude: 12.3470 },
+    neighborhood: 'Castello',
+    type: 'osteria',
+    cuisineTypes: ['Venetian', 'Seafood'],
+    rating: 4.5,
+    reviewCount: 1500,
+    priceLevel: 3,
+    reservationRequired: 'essential',
+    reservationLeadDays: 14,
+    reservationNotes: 'Book 2 weeks ahead. Hidden courtyard — ask for directions.'
+  },
+  'venice-10': {
+    name: 'Trattoria Antiche Carampane',
+    address: 'Rio Terà de le Carampane, 1911, 30125 Venezia',
+    coordinates: { latitude: 45.4390, longitude: 12.3330 },
+    neighborhood: 'San Polo',
+    type: 'trattoria',
+    cuisineTypes: ['Venetian', 'Seafood'],
+    rating: 4.4,
+    reviewCount: 2800,
+    priceLevel: 3,
+    reservationRequired: 'recommended',
+    reservationLeadDays: 7,
+    reservationNotes: 'Book 1 week ahead for dinner. Lunch walk-in usually ok.'
   },
 
-  // Add more as you research...
-  // 'venice-4': { ... }
+  // === TRADITIONAL VENETIAN ===
+  'venice-7': {
+    name: 'Al Vecio Marangon',
+    address: 'Calle de la Chiesa, 210, 30123 Venezia',
+    coordinates: { latitude: 45.4310, longitude: 12.3290 },
+    neighborhood: 'Dorsoduro',
+    type: 'trattoria',
+    cuisineTypes: ['Venetian', 'Traditional'],
+    rating: 4.3,
+    reviewCount: 800,
+    priceLevel: 2,
+    reservationRequired: 'none'
+  },
+  'venice-8': {
+    name: 'Dalla Marisa',
+    address: 'Fondamenta di San Giobbe, 652/B, 30121 Venezia',
+    coordinates: { latitude: 45.4445, longitude: 12.3240 },
+    neighborhood: 'Cannaregio',
+    type: 'trattoria',
+    cuisineTypes: ['Venetian', 'Home Cooking'],
+    rating: 4.4,
+    reviewCount: 600,
+    priceLevel: 2,
+    reservationRequired: 'essential',
+    reservationLeadDays: 3,
+    reservationNotes: 'No menu — Marisa cooks what she bought. Cash only. Call to reserve.'
+  },
+  'venice-11': {
+    name: 'Osteria al Ponte del Diavolo',
+    address: 'Fondamenta Borgo, 10/B, 30142 Torcello',
+    coordinates: { latitude: 45.4973, longitude: 12.4178 },
+    neighborhood: 'Torcello',
+    type: 'restaurant',
+    cuisineTypes: ['Venetian', 'Seafood', 'Traditional'],
+    rating: 4.3,
+    reviewCount: 700,
+    priceLevel: 3,
+    reservationRequired: 'recommended',
+    reservationLeadDays: 7
+  },
+  'venice-12': {
+    name: 'Osteria al Timon',
+    address: 'Fondamenta degli Ormesini, 2754, 30121 Venezia',
+    coordinates: { latitude: 45.4440, longitude: 12.3275 },
+    neighborhood: 'Cannaregio',
+    type: 'osteria',
+    cuisineTypes: ['Venetian', 'Wine Bar'],
+    rating: 4.2,
+    reviewCount: 1800,
+    priceLevel: 2,
+    reservationRequired: 'none'
+  },
+
+  // === PIZZA / BAKERY ===
+  'venice-13': {
+    name: 'Antico Forno',
+    address: 'Ruga Rialto, 970, 30125 Venezia',
+    coordinates: { latitude: 45.4378, longitude: 12.3350 },
+    neighborhood: 'San Polo',
+    type: 'bacaro',
+    cuisineTypes: ['Pizza', 'Bakery'],
+    rating: 4.1,
+    reviewCount: 3200,
+    priceLevel: 1,
+    reservationRequired: 'none'
+  },
+
+  // === GELATO ===
+  'venice-14': {
+    name: 'SuSo Gelatoteca',
+    address: 'Calle de la Bissa, 5453, 30124 Venezia',
+    coordinates: { latitude: 45.4355, longitude: 12.3380 },
+    neighborhood: 'San Marco',
+    type: 'gelateria',
+    cuisineTypes: ['Gelato', 'Dessert'],
+    rating: 4.5,
+    reviewCount: 5200,
+    priceLevel: 1,
+    reservationRequired: 'none'
+  },
+  'venice-15': {
+    name: 'Gelateria Nico',
+    address: 'Dorsoduro, 922, 30123 Venezia',
+    coordinates: { latitude: 45.4298, longitude: 12.3268 },
+    neighborhood: 'Dorsoduro',
+    type: 'gelateria',
+    cuisineTypes: ['Gelato', 'Dessert'],
+    rating: 4.3,
+    reviewCount: 2400,
+    priceLevel: 1,
+    reservationRequired: 'none'
+  },
 };
 
 // ============================================================================
 // ASSEMBLED ENHANCED RESTAURANTS
 // ============================================================================
 
-/**
- * TESTING: Venice removed from manual curation
- *
- * Returns empty array to force AI generation (Tier 3).
- * This allows testing of the full 3-tier hybrid system:
- *
- * TEST SCENARIO:
- * 1. Create Venice itinerary in app
- * 2. Tier 1 (Manual): getVeniceRestaurants() returns [] - SKIP
- * 3. Tier 2 (Cache): No cache exists on first run - SKIP
- * 4. Tier 3 (AI): Triggers AI generation
- *    - Google Places API searches restaurants along route
- *    - Fetches reviews (top 20 restaurants)
- *    - OpenAI extracts signature dishes, tips, tourist scores
- *    - Cost: ~$0.50-1.00
- *    - Time: 30-60 seconds
- *    - Results cached for 7 days
- *
- * SECOND USER TEST:
- * 1. Create similar Venice itinerary
- * 2. Tier 1: Still returns [] - SKIP
- * 3. Tier 2: Cache HIT (from first user) - USE CACHED DATA
- * 4. Cost: $0, Time: Instant
- */
 export function getVeniceRestaurants(): EnhancedRestaurant[] {
-  // Return empty array to force AI generation for testing
-  return [];
+  return Object.keys(veniceRestaurantMetadata).map(id => {
+    const metadata = veniceRestaurantMetadata[id];
+    const signatureDish = veniceSignatureDishes[id];
+    const localTip = veniceLocalTips[id];
+
+    const weeklyHours = getWeeklyHours(metadata.type, veniceClosedDays[id]);
+
+    return {
+      id,
+      name: metadata.name,
+      coordinates: metadata.coordinates,
+      rating: metadata.rating,
+      reviewCount: metadata.reviewCount,
+      priceLevel: metadata.priceLevel,
+      cuisineTypes: metadata.cuisineTypes,
+      address: metadata.address,
+      cityId: 'venice',
+      type: metadata.type,
+      isOpenNow: isRestaurantOpen(weeklyHours, new Date()),
+      famousFor: signatureDish ? [signatureDish.name] : [],
+      safeDishes: { vegetarian: [], vegan: [], glutenFree: [], dairyFree: [], nutFree: [], noBeef: [], halal: [], kosher: [] },
+      weeklyHours,
+      reservationRequired: metadata.reservationRequired,
+      reservationLeadDays: metadata.reservationLeadDays,
+      reservationNotes: metadata.reservationNotes,
+      placeId: '',
+      imageUrl: '',
+      distance: 0,
+
+      insights: {
+        signatureDish,
+        localTip,
+        touristTrapAnalysis: {
+          score: 20,
+          isTouristTrap: false,
+          reason: 'Manually curated authentic Venetian establishment'
+        },
+        extractedAt: Date.now(),
+        source: 'manual'
+      },
+
+      contextScore: 0,
+      mealType: 'lunch' as const,
+      routeContext: {
+        position: 'between',
+        nearbyAttraction: '',
+        walkTime: 0,
+        routeFit: ''
+      }
+    };
+  });
 }
-
-// ============================================================================
-// RESEARCH TEMPLATE
-// ============================================================================
-
-/**
- * Use this template when researching each restaurant:
- *
- * 1. BASIC INFO
- *    - Name
- *    - Address (get from Google Maps)
- *    - Coordinates (lat/long from Google Maps)
- *    - Neighborhood (San Marco, San Polo, Dorsoduro, Castello, Cannaregio)
- *    - Type (bacaro, osteria, trattoria, restaurant, gelateria)
- *
- * 2. SIGNATURE DISH
- *    - What are they famous for?
- *    - Price (get from menu or reviews)
- *    - Brief description
- *
- * 3. LOCAL TIP
- *    - Reservation strategy (many bacari don't take reservations)
- *    - Standing vs sitting (bacari tradition is standing at bar)
- *    - Best time to visit
- *    - Payment method (many still cash only)
- *    - Cicchetti etiquette (order multiple small plates)
- *
- * 4. VALIDATION
- *    - Rating: 4.0+ preferred
- *    - Review count: 500+ preferred
- *    - Check Google Maps, TripAdvisor, Reddit r/venice
- *    - Avoid obvious tourist traps near San Marco
- *
- * 5. TOURIST TRAP SCORE (manual assessment)
- *    - 0-30: Authentic local spot (bacari, away from San Marco)
- *    - 31-50: Popular but good
- *    - 51-70: Tourist-friendly but acceptable
- *    - 71-100: Avoid (tourist trap, especially around San Marco)
- */
-
-// ============================================================================
-// VENICE NEIGHBORHOOD GUIDE
-// ============================================================================
-
-/**
- * Key neighborhoods for restaurant research:
- *
- * 1. San Polo (Rialto Market area) - BEST for bacari
- *    - All'Arco
- *    - Cantina Do Spade
- *    - Cantina Do Mori (oldest bacaro)
- *
- * 2. Dorsoduro - Artsy, less touristy
- *    - Osteria ai 4 Feri
- *    - Cantinone Già Schiavi
- *    - Al Vecio Marangon
- *
- * 3. Castello - Residential, authentic
- *    - Osteria alle Testiere
- *    - Corte Sconta
- *    - Trattoria Dai Tosi
- *
- * 4. Cannaregio - Local neighborhood
- *    - Dalla Marisa (home cooking, set menu)
- *    - Vino Vero
- *    - Osteria al Timon
- *
- * 5. San Marco - AVOID for meals (tourist traps)
- *    - Only exception: historic cafes for coffee/aperitivo
- *    - Caffè Florian (expensive but historic)
- *
- * 6. Giudecca - Off main island, authentic
- *    - I Figli delle Stelle
- *    - Ristorante Altanella
- */
-
-// ============================================================================
-// VENICE SPECIALTY FOODS TO COVER
-// ============================================================================
-
-/**
- * Try to include variety across these Venetian specialties:
- *
- * CICCHETTI (Small plates, Venetian tapas):
- * - Baccalà mantecato (creamed salt cod)
- * - Sarde in saor (sweet/sour sardines)
- * - Polpette (meatballs)
- * - Crostini with toppings
- *
- * SEAFOOD (Venice specialty):
- * - Spaghetti alle vongole (clams)
- * - Risotto di pesce (seafood risotto)
- * - Moeche (soft-shell crab, seasonal)
- * - Fritto misto (fried seafood)
- *
- * PASTA/RISOTTO:
- * - Bigoli in salsa (thick pasta with anchovy sauce)
- * - Risotto al nero di seppia (squid ink risotto)
- * - Spaghetti alle vongole
- *
- * LIVER:
- * - Fegato alla veneziana (liver with onions)
- *
- * WINE:
- * - Prosecco (local sparkling)
- * - Soave (white wine)
- * - Valpolicella (red wine)
- * - Spritz (aperitivo)
- *
- * SWEETS:
- * - Fritole (carnival pastry)
- * - Baicoli (thin cookies)
- * - Gelato (artisan gelaterias)
- */
-
-// ============================================================================
-// FAMOUS VENICE RESTAURANTS TO RESEARCH
-// ============================================================================
-
-/**
- * Starter list (verify these are good before adding):
- *
- * BACARI (Wine bars with cicchetti):
- * - All'Arco (Rialto)
- * - Cantina Do Spade (Rialto)
- * - Cantina Do Mori (oldest bacaro, 1462)
- * - Cantinone Già Schiavi (Dorsoduro)
- * - Osteria ai 4 Feri (Dorsoduro)
- *
- * SEAFOOD RESTAURANTS:
- * - Osteria alle Testiere (Castello) - reservation essential
- * - Corte Sconta (Castello)
- * - Trattoria Antiche Carampane (San Polo)
- * - Al Covo (Castello)
- *
- * TRADITIONAL VENETIAN:
- * - Dalla Marisa (Cannaregio) - set menu, no choice
- * - Trattoria Dai Tosi (Castello)
- * - Al Vecio Marangon (Dorsoduro)
- * - Osteria al Timon (Cannaregio)
- *
- * PIZZA (less common in Venice):
- * - Antico Forno (decent option if needed)
- *
- * GELATO:
- * - Suso Gelatoteca (artisan, Dorsoduro)
- * - Gelateria Nico (Zattere waterfront)
- * - Alaska Gelateria
- *
- * MARKETS (for cicchetti/street food):
- * - Rialto Market (morning only)
- * - Bar all'Orologio (market bar)
- */
-
-// ============================================================================
-// VENICE-SPECIFIC WARNINGS
-// ============================================================================
-
-/**
- * IMPORTANT: Venice has unique challenges:
- *
- * 1. TOURIST TRAPS
- *    - Anywhere with photos on menu = avoid
- *    - Restaurants with touts outside = avoid
- *    - San Marco restaurants = mostly tourist traps
- *    - "Menu turistico" = avoid
- *
- * 2. PRICING
- *    - Coperto (cover charge): €2-4 per person is normal
- *    - Servizio (service charge): 10-15% if not included
- *    - Sitting tax in San Marco: avoid, very expensive
- *
- * 3. BACARI ETIQUETTE
- *    - Traditionally standing at bar
- *    - Order cicchetti in multiples of 2-3
- *    - Pay as you go or at end
- *    - Spritz costs €3-5 at bacari, €10+ at San Marco
- *
- * 4. RESERVATIONS
- *    - High-end: book 1-2 months ahead
- *    - Mid-range: book 1 week ahead
- *    - Bacari: usually no reservations (first-come)
- *
- * 5. SEASONAL
- *    - Moeche (soft-shell crab): April-May, October-November only
- *    - Fritole: Carnival season (Feb-March) only
- *    - Some places close in winter or August
- */
-
-// ============================================================================
-// AUTHENTIC VS TOURIST TRAP INDICATORS
-// ============================================================================
-
-/**
- * AUTHENTIC SIGNS (0-30 tourist trap score):
- * ✅ Menu in Italian only (or Italian + English)
- * ✅ Handwritten daily specials
- * ✅ Locals eating/drinking there
- * ✅ Away from San Marco
- * ✅ Simple decor
- * ✅ No photos on menu
- * ✅ Reasonable prices (€12-20 for pasta)
- *
- * TOURIST TRAP SIGNS (71-100 tourist trap score):
- * ❌ Photos on laminated menu
- * ❌ "Menu turistico" for €15-20
- * ❌ Staff recruiting outside ("Come! Special deal!")
- * ❌ Located on main route to San Marco
- * ❌ Pasta €25+, coperto €5+
- * ❌ Menu in 5+ languages with flags
- * ❌ "Typical Venetian" or "Traditional" in English
- */

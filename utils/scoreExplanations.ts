@@ -40,20 +40,20 @@ export function getScoreExplanation(
 }
 
 /**
- * Quality score explanation (0-30 points)
+ * Quality score explanation (0-25 points)
  * Based on rating and review count
  */
 function getQualityExplanation(restaurant: EnhancedRestaurant, score: number): string {
   const rating = restaurant.rating;
   const reviewCount = restaurant.reviewCount;
 
-  if (score >= 28) {
+  if (score >= 23) {
     return `Excellent: ${rating.toFixed(1)}★ rating with ${reviewCount.toLocaleString()} reviews`;
-  } else if (score >= 24) {
-    return `Very good: ${rating.toFixed(1)}★ rating with ${reviewCount.toLocaleString()} reviews`;
   } else if (score >= 20) {
+    return `Very good: ${rating.toFixed(1)}★ rating with ${reviewCount.toLocaleString()} reviews`;
+  } else if (score >= 16) {
     return `Good: ${rating.toFixed(1)}★ rating with ${reviewCount.toLocaleString()} reviews`;
-  } else if (score >= 15) {
+  } else if (score >= 12) {
     return `Above average: ${rating.toFixed(1)}★ rating with ${reviewCount.toLocaleString()} reviews`;
   } else {
     return `${rating.toFixed(1)}★ rating with ${reviewCount.toLocaleString()} reviews`;
@@ -61,7 +61,7 @@ function getQualityExplanation(restaurant: EnhancedRestaurant, score: number): s
 }
 
 /**
- * Authenticity score explanation (0-25 points)
+ * Authenticity score explanation (0-20 points)
  * Based on tourist trap score (inverted)
  */
 function getAuthenticityExplanation(restaurant: EnhancedRestaurant, score: number): string {
@@ -83,7 +83,7 @@ function getAuthenticityExplanation(restaurant: EnhancedRestaurant, score: numbe
 }
 
 /**
- * Convenience score explanation (0-25 points)
+ * Convenience score explanation (0-43 points)
  * Based on distance from route
  */
 function getConvenienceExplanation(restaurant: EnhancedRestaurant, score: number): string {

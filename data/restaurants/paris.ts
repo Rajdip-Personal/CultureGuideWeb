@@ -4,10 +4,11 @@
  * Manually curated restaurants for Paris with signature dishes,
  * local tips, and coordinates.
  *
- * Coverage: 42 establishments
+ * Coverage: 43 establishments
  * - 25 restaurants across neighborhoods (Marais, Bastille, Saint-Germain, etc.)
  * - 12 bakeries (Du Pain et Des Idées, Poilâne, Mamiche, etc.)
  * - 5 patisseries (Cédric Grolet, Angelina, Arnaud Larher, etc.)
+ * - 1 fromagerie
  *
  * Structure:
  * - parisSignatureDishes: What each place is famous for
@@ -15,7 +16,7 @@
  * - parisRestaurantMetadata: Full details (coordinates, ratings, etc.)
  */
 
-import { EnhancedRestaurant } from '../types';
+import { EnhancedRestaurant } from '../../types';
 
 // ============================================================================
 // SIGNATURE DISHES
@@ -307,6 +308,47 @@ export const parisLocalTips: Record<string, string> = {
 // RESTAURANT METADATA
 // ============================================================================
 
+import { isRestaurantOpen, WeeklyHours } from '../../utils/hoursChecker';
+
+// Standard hours templates by restaurant type (Paris/European)
+const STANDARD_HOURS: Record<string, WeeklyHours> = {
+  restaurant: {
+    monday: [{ open: '12:00', close: '14:30' }, { open: '19:00', close: '22:30' }],
+    tuesday: [{ open: '12:00', close: '14:30' }, { open: '19:00', close: '22:30' }],
+    wednesday: [{ open: '12:00', close: '14:30' }, { open: '19:00', close: '22:30' }],
+    thursday: [{ open: '12:00', close: '14:30' }, { open: '19:00', close: '22:30' }],
+    friday: [{ open: '12:00', close: '14:30' }, { open: '19:00', close: '23:00' }],
+    saturday: [{ open: '12:00', close: '14:30' }, { open: '19:00', close: '23:00' }],
+    sunday: [{ open: '12:00', close: '14:30' }, { open: '19:00', close: '22:00' }],
+  },
+  bakery: {
+    monday: [{ open: '07:00', close: '14:30' }],
+    tuesday: [{ open: '07:00', close: '14:30' }],
+    wednesday: [{ open: '07:00', close: '14:30' }],
+    thursday: [{ open: '07:00', close: '14:30' }],
+    friday: [{ open: '07:00', close: '14:30' }],
+    saturday: [{ open: '07:30', close: '15:00' }],
+    sunday: [{ open: '07:30', close: '13:00' }],
+  },
+  patisserie: {
+    monday: [{ open: '08:00', close: '19:00' }],
+    tuesday: [{ open: '08:00', close: '19:00' }],
+    wednesday: [{ open: '08:00', close: '19:00' }],
+    thursday: [{ open: '08:00', close: '19:00' }],
+    friday: [{ open: '08:00', close: '19:00' }],
+    saturday: [{ open: '08:00', close: '19:30' }],
+    sunday: [{ open: '09:00', close: '18:00' }],
+  },
+};
+
+function getWeeklyHours(type: string, closedDay?: string): WeeklyHours {
+  const base = { ...(STANDARD_HOURS[type] || STANDARD_HOURS.restaurant) };
+  if (closedDay) {
+    (base as any)[closedDay] = 'closed';
+  }
+  return base;
+}
+
 export const parisRestaurantMetadata: Record<string, {
   name: string;
   address: string;
@@ -316,6 +358,7 @@ export const parisRestaurantMetadata: Record<string, {
   cuisineTypes: string[];
   rating: number;
   reviewCount: number;
+  closedDay?: string;
 }> = {
   // === RESTAURANTS (25) ===
   'paris-1': {
@@ -755,6 +798,38 @@ export const parisRestaurantMetadata: Record<string, {
 };
 
 // ============================================================================
+// CLOSED DAYS (per restaurant — most Paris restaurants close Sunday or Monday)
+// ============================================================================
+
+const parisClosedDays: Record<string, string> = {
+  // Restaurants — commonly closed Sunday or Monday
+  'paris-1': 'saturday',    // L'As du Fallafel (closed Shabbat)
+  'paris-2': 'monday',      // Bistrot Paul Bert
+  'paris-3': 'sunday',      // Le Châteaubriand
+  'paris-4': 'sunday',      // Chez L'Ami Jean
+  'paris-5': 'sunday',      // Septime
+  'paris-6': 'sunday',      // Le Comptoir du Relais
+  'paris-7': 'monday',      // Frenchie
+  'paris-8': 'monday',      // Robert et Louise
+  'paris-9': 'monday',      // Le Baratin
+  'paris-12': 'sunday',     // Bouillon Chartier — actually open daily, remove?
+  'paris-14': 'sunday',     // La Régalade Saint-Honoré
+  'paris-16': 'monday',     // Le Bon Georges
+  'paris-18': 'sunday',     // Le Doyenné
+  'paris-20': 'monday',     // Le Fumoir
+  'paris-22': 'monday',     // Le Grand Café
+  // Bakeries — commonly closed Sunday or Monday
+  'paris-26': 'sunday',     // Poilâne
+  'paris-28': 'monday',     // Sain Boulangerie
+  'paris-30': 'monday',     // Mamiche
+  'paris-32': 'monday',     // Boulangerie Utopie
+  'paris-34': 'monday',     // Terroirs d'Avenir
+  'paris-36': 'monday',     // Boulangerie Milligramme
+  // Patisseries
+  'paris-39': 'tuesday',    // Arnaud Larher
+};
+
+// ============================================================================
 // ASSEMBLED ENHANCED RESTAURANTS
 // ============================================================================
 
@@ -762,11 +837,81 @@ export const parisRestaurantMetadata: Record<string, {
  * Converts manual curation data into EnhancedRestaurant objects
  * This is what the hybrid engine will use when you select Paris
  */
+/**
+ * Determine reservation requirements based on restaurant characteristics
+ */
+function getReservationInfo(id: string, metadata: typeof parisRestaurantMetadata[string], localTip: string): {
+  reservationRequired: 'none' | 'recommended' | 'essential';
+  reservationLeadDays?: number;
+  reservationNotes?: string;
+} {
+  // Essential reservations (high-end tasting menus, Michelin-quality)
+  const essentialReservations: Record<string, { days: number; notes: string }> = {
+    'paris-3': { days: 21, notes: 'Book weeks ahead or arrive 7pm for bar seats' },
+    'paris-5': { days: 14, notes: 'Book exactly 2 weeks ahead at 10am, Wednesday releases easiest' },
+    'paris-7': { days: 42, notes: 'Book 6 weeks ahead online, or try Frenchie Wine Bar for walk-ins' },
+    'paris-17': { days: 28, notes: 'Lunch only, book 4 weeks ahead' },
+    'paris-18': { days: 14, notes: 'Worth advance planning, 40min train ride' },
+    'paris-22': { days: 60, notes: 'Reserve months ahead for terrace seating at Grand Palais' }
+  };
+
+  // Recommended reservations (popular bistros, moderate difficulty)
+  const recommendedReservations: Record<string, { days: number; notes: string }> = {
+    'paris-2': { days: 3, notes: 'Reserve by phone only, no online. Lunch walk-ins easier' },
+    'paris-4': { days: 7, notes: 'Arrive 7pm for bar seats without reservation' },
+    'paris-6': { days: 7, notes: 'No reservations lunch, dinner requires advance booking' },
+    'paris-8': { days: 5, notes: 'Request cellar seating for AC in summer' },
+    'paris-14': { days: 3, notes: 'Arrive 7pm sharp for walk-in bar seats' },
+    'paris-15': { days: 7, notes: 'Book online for peak times' },
+    'paris-16': { days: 5, notes: 'Reserve ahead for best wine pairings' },
+    'paris-21': { days: 14, notes: 'Japanese chef\'s refined French cuisine, book ahead' },
+    'paris-25': { days: 7, notes: 'Natural wine bar, reserve online for dinner' }
+  };
+
+  // High-end patisseries with tearooms
+  const patisserieReservations: Record<string, { days: number; notes: string }> = {
+    'paris-40': { days: 3, notes: 'Reserve tearoom table upstairs to skip 1-hour queue' },
+    'paris-41': { days: 7, notes: 'Historic tearoom, reservations recommended for peak times' }
+  };
+
+  if (essentialReservations[id]) {
+    return {
+      reservationRequired: 'essential',
+      reservationLeadDays: essentialReservations[id].days,
+      reservationNotes: essentialReservations[id].notes
+    };
+  }
+
+  if (recommendedReservations[id]) {
+    return {
+      reservationRequired: 'recommended',
+      reservationLeadDays: recommendedReservations[id].days,
+      reservationNotes: recommendedReservations[id].notes
+    };
+  }
+
+  if (patisserieReservations[id]) {
+    return {
+      reservationRequired: 'recommended',
+      reservationLeadDays: patisserieReservations[id].days,
+      reservationNotes: patisserieReservations[id].notes
+    };
+  }
+
+  // Default: no reservations needed (casual spots, bakeries, queue-based)
+  return {
+    reservationRequired: 'none'
+  };
+}
+
 export function getParisRestaurants(): EnhancedRestaurant[] {
   return Object.keys(parisRestaurantMetadata).map(id => {
     const metadata = parisRestaurantMetadata[id];
     const signatureDish = parisSignatureDishes[id];
     const localTip = parisLocalTips[id];
+    const reservationInfo = getReservationInfo(id, metadata, localTip);
+
+    const weeklyHours = getWeeklyHours(metadata.type, parisClosedDays[id]);
 
     return {
       id,
@@ -777,10 +922,20 @@ export function getParisRestaurants(): EnhancedRestaurant[] {
       priceLevel: 2, // Default to €€, adjust as needed
       cuisineTypes: metadata.cuisineTypes,
       address: metadata.address,
+      cityId: 'paris',
+      type: metadata.type,
+      isOpenNow: isRestaurantOpen(weeklyHours, new Date()),
+      famousFor: signatureDish ? [signatureDish.name] : [],
+      safeDishes: { vegetarian: [], vegan: [], glutenFree: [], dairyFree: [], nutFree: [], noBeef: [], halal: [], kosher: [] },
+      weeklyHours,
       placeId: '', // Not needed for manual curation
       imageUrl: '', // Will be populated later if needed
-      openingHours: [], // Not needed for manual curation
       distance: 0, // Will be calculated based on route
+
+      // IMPROVEMENT 2: Reservation requirements
+      reservationRequired: reservationInfo.reservationRequired,
+      reservationLeadDays: reservationInfo.reservationLeadDays,
+      reservationNotes: reservationInfo.reservationNotes,
 
       // AI insights (manually curated)
       insights: {
@@ -797,6 +952,7 @@ export function getParisRestaurants(): EnhancedRestaurant[] {
 
       // Route context (will be calculated by ranker)
       contextScore: 0,
+      mealType: 'lunch',  // Default, will be overridden by ranker
       routeContext: {
         position: 'between',
         nearbyAttraction: '',

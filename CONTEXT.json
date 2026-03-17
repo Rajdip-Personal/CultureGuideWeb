@@ -1,0 +1,374 @@
+{
+  "project": {
+    "name": "CultureGuide",
+    "description": "React Native (Expo) mobile app for tourists - museum guide, itinerary planner, and restaurant recommendations",
+    "version": "1.5.1",
+    "platform": "iOS/Android/Web via Expo SDK 54",
+    "language": "TypeScript",
+    "framework": "React Native 0.81.5 + Expo Router v6"
+  },
+
+  "techStack": {
+    "runtime": "Expo SDK 54 (New Architecture enabled)",
+    "routing": "expo-router v6 (file-based)",
+    "state": "React useState/useEffect (no global state library)",
+    "storage": "AsyncStorage (@react-native-async-storage/async-storage)",
+    "ai": "OpenAI gpt-3.5-turbo via backend proxy (Express.js)",
+    "maps": "OSRM (Open Source Routing Machine) for walking routes",
+    "location": "expo-location",
+    "network": "expo-network (hook + service)",
+    "styling": "React Native StyleSheet (no external UI library)",
+    "testing": "Jest 30 + ts-jest 29",
+    "dependencies": [
+      "expo-linear-gradient",
+      "react-native-calendars",
+      "react-native-gesture-handler",
+      "react-native-reanimated",
+      "react-native-screens",
+      "react-native-safe-area-context",
+      "react-native-web",
+      "react-native-worklets",
+      "expo-network",
+      "expo-constants",
+      "expo-dev-client",
+      "expo-linking",
+      "expo-status-bar",
+      "@react-native-masked-view/masked-view",
+      "openai",
+      "localtunnel"
+    ]
+  },
+
+  "architecture": {
+    "pattern": "Service-oriented with utility modules",
+    "dataFlow": "Screens -> Services -> Utils -> Data",
+    "backend": "Express.js proxy at localhost:3000 (proxies OpenAI + Google Places API). Dual-mode: backend proxy (secure, X-API-Key auth) or direct API calls (less secure, EXPO_PUBLIC_ keys).",
+    "caching": "AsyncStorage with TTL (7 days for AI, 24h for restaurants, 30 days for geocoding, 30 days for OSRM routes). Pinned cache entries survive cleanup. Stale cache fallback when offline.",
+    "offlineResilience": {
+      "staleCacheFallback": "When Tier 3 AI generation fails (offline/network error), recovers from ANY existing cache (even expired or old scoring version) via findAnyCacheForMeal()",
+      "pinnedCache": "Protected entries (setPinnedCache/isPinned) that survive clearExpiredCache() cleanup for Download for Offline functionality",
+      "osrmRouteCaching": "OSRM routes cached in AsyncStorage with 30-day TTL, stale cache fallback on OSRM failure",
+      "networkService": "services/networkService.ts — non-hook network status check (expo-network) for use in services",
+      "networkHook": "hooks/useNetworkStatus.ts — React hook polling every 10 seconds, used by root layout for offline banner"
+    },
+    "scoringVersion": 6,
+    "scoringVersionHistory": {
+      "v1": "Initial scoring",
+      "v2": "Hotel proximity bonuses, route progression penalties",
+      "v3": "Meal time awareness, reservation accessibility bonus, Venice walk multiplier",
+      "v4": "Rebalanced weights (convenience 39%), hard exclusion for 0 convenience, distance check on hotel bonus",
+      "v5": "Dinner hotel-return bonus, meal service filtering (bakeries for breakfast only, restaurants for lunch/dinner)",
+      "v6": "Breakfast directional zone — uses hotel distance + direction toward first attraction instead of route point index. ScoreBreakdown now includes distanceScore, progressionScore, hotelBonus sub-components."
+    }
+  },
+
+  "navigation": {
+    "flow": "/ -> /countries -> /countries/[countryCode] -> /cities/[cityId] -> (itinerary | restaurants | exhibits | settings)",
+    "screens": {
+      "/": "Redirect to /countries",
+      "/countries": "Country list (France, Italy)",
+      "/countries/[countryCode]": "City list for country",
+      "/cities/[cityId]": "City hub with tab navigation (Overview, Itinerary, Exhibits, Restaurants, Settings)",
+      "/cities/[cityId]/itinerary": "AI itinerary parser + planner with meal break insertion",
+      "/cities/[cityId]/restaurants": "Restaurant recommendations (itinerary or nearby mode)",
+      "/cities/[cityId]/restaurants/[restaurantId]": "Restaurant detail page",
+      "/cities/[cityId]/settings": "Dietary preference settings + cache management",
+      "/cities/[cityId]/exhibits": "Museum exhibits entry (links to /exhibits/)",
+      "/debug-errors": "Error viewer — debug screen for logged errors, breadcrumbs, and stats",
+      "/exhibits": "Museum listing (Ancient Civilizations, Modern Art, Natural History)",
+      "/exhibits/modern-art-gallery": "Modern Art Gallery — museum list (Musee d'Orsay)",
+      "/exhibits/modern-art-gallery/musee-orsay": "Musee d'Orsay main screen — info, artworks, floor plan, tour access",
+      "/exhibits/modern-art-gallery/musee-orsay/tours": "Saved tours list for Musee d'Orsay",
+      "/exhibits/modern-art-gallery/musee-orsay/tours/builder": "Interactive tour builder — select up to 10 artworks, optimize route",
+      "/exhibits/modern-art-gallery/musee-orsay/tours/[tourId]": "Tour execution — optimized route, floor plan, progress tracking",
+      "/exhibits/modern-art-gallery/musee-orsay/artworks/[artworkId]": "Artwork detail — full image, description, location, offline caching"
+    },
+    "layouts": {
+      "app/_layout.tsx": "Root Stack — cache cleanup on startup, offline banner via useNetworkStatus hook",
+      "app/cities/_layout.tsx": "Cities Stack",
+      "app/cities/[cityId]/_layout.tsx": "City Tabs (Overview, Itinerary, Exhibits, Restaurants, Settings)",
+      "app/cities/[cityId]/restaurants/_layout.tsx": "Restaurants Stack",
+      "app/exhibits/_layout.tsx": "Exhibits Stack",
+      "app/exhibits/modern-art-gallery/_layout.tsx": "Modern Art Gallery Stack"
+    }
+  },
+
+  "cities": {
+    "paris": { "restaurants": 43, "tier": "manual", "types": "25 restaurant, 12 bakery, 5 patisserie, 1 fromagerie", "walkMultiplier": 1.0 },
+    "rome": { "restaurants": 40, "tier": "manual", "types": "25 restaurant, 10 bakery, 5 patisserie", "walkMultiplier": 1.2 },
+    "venice": { "restaurants": 15, "tier": "manual", "types": "4 bacari, 4 osterie, 4 trattorias, 1 bakery, 2 gelaterias", "walkMultiplier": 1.5 }
+  },
+
+  "recommendationEngine": {
+    "tiers": {
+      "1_manual": "Curated restaurants from data/restaurants/*.ts (instant, free, best quality)",
+      "2_cache": "Previously generated AI results from AsyncStorage (instant, free)",
+      "3_ai": "Fresh AI generation via Google Places + OpenAI (~$0.16/meal, ~30 sec)",
+      "4_stale_cache": "Fallback: any existing cache (even expired/old version) when AI generation fails offline"
+    },
+    "qualityGates": {
+      "minRecommendations": 2,
+      "minAvgScore": 50,
+      "minGoodScorePercentage": 0.6,
+      "goodScoreThreshold": 60
+    },
+    "scoring": {
+      "total": "0-110 composite score",
+      "quality": { "max": 25, "formula": "rating/5 * 12.5 + log10(reviewCount+1) * 4.166" },
+      "authenticity": { "max": 20, "formula": "(100 - touristTrapScore) / 5" },
+      "convenience": {
+        "max": 43,
+        "distanceBuckets": { "<100m": 43, "100-200m": 38, "200-400m": 32, "400-600m": 21, "600-800m": 10, ">800m": "EXCLUDED" },
+        "progression": {
+          "breakfast": "v6: hotel distance + direction toward first attraction. <=600m AND on-the-way = +5, <=1000m AND on-the-way = +3, else -15. 200m backtrack tolerance.",
+          "lunch": "33-66% of route = +5, 20-80% = +3, beyond = -15",
+          "dinner": "Near hotel (<500m, progression <0.50) = +5 (v5 fix), 66%+ = +5, 50-66% = +3, below = -15"
+        },
+        "hotelBonus": "Breakfast/dinner near hotel (<500m from hotel-start point) = +5",
+        "hardExclusion": ">800m from route = excluded (convenience 0)"
+      },
+      "timing": { "max": 15, "openNow": 10, "mealTypeMatch": "3-5" },
+      "curation": { "max": 5, "curatedIds": "paris-1 through paris-10" },
+      "accessibility": { "max": 2, "noReservation": 2 }
+    },
+    "mealServiceFilter": {
+      "v5": true,
+      "rules": {
+        "bakery_patisserie": ["breakfast", "lunch"],
+        "gelateria": ["snack"],
+        "cafe": ["breakfast", "lunch", "snack"],
+        "restaurant_default": ["lunch", "dinner"]
+      },
+      "breakfastKeywords": "breakfast, brunch, brasserie, morning, croissant, petit dejeuner, hotel",
+      "breakfastFallback": "When < 3 breakfast-appropriate restaurants found, includes all nearby restaurants with timing penalty"
+    },
+    "touristTrapDetector": {
+      "threshold": 70,
+      "factors": "landmarkProximity (0-40) + priceRatingPenalty (0-30) - qualityBonus (0-40)"
+    },
+    "diversityFilter": "Max 2 restaurants per primary cuisine type",
+    "crossMealDedup": "Breakfast IDs excluded from lunch, breakfast+lunch IDs excluded from dinner"
+  },
+
+  "routeSystem": {
+    "generation": "OSRM walking routes with 30-day AsyncStorage cache (fallback: straight-line interpolation every 300m). Stale cache fallback on OSRM failure.",
+    "hotelHandling": "Hotel prepended as 'hotel-start' at progression=0, NO hotel-end (one-way route)",
+    "routingProfile": {
+      "detection": "Detour ratio = OSRM distance / straight-line distance",
+      "complex": { "ratio": ">1.8", "corridor": "150m", "walkMultiplier": 1.5, "example": "Venice" },
+      "moderate": { "ratio": ">1.4", "corridor": "250m", "walkMultiplier": 1.2, "example": "Rome" },
+      "grid": { "ratio": "<1.4", "corridor": "400m", "walkMultiplier": 1.0, "example": "Paris" }
+    },
+    "corridorSearch": "Bounding box + perpendicular distance filter (350m proximity filter, then 800m scoring threshold)"
+  },
+
+  "mealTimes": {
+    "european": true,
+    "breakfast": { "window": "07:00-10:30", "defaultTime": "8:00 AM", "maxCount": 3 },
+    "lunch": { "window": "12:00-14:30", "defaultTime": "12:00 PM", "maxCount": 5 },
+    "dinner": { "window": "19:00-22:00", "defaultTime": "7:00 PM", "maxCount": 5 },
+    "snack": { "defaultTime": "3:00 PM", "maxCount": 3 },
+    "urgencyStates": ["upcoming", "active", "closing_soon", "closed"],
+    "mealBreakInsertion": {
+      "file": "utils/mealBreakInserter.ts",
+      "description": "Client-side deterministic meal break insertion after time calculation (not AI)",
+      "breakfast": { "window": "7:00-10:00", "duration": 45, "placement": "just before first attraction" },
+      "lunch": { "window": "12:00-14:30", "duration": 60 },
+      "dinner": { "window": "19:00-22:00", "duration": 75 },
+      "skipCondition": "If user already has a meal venue in that time window (keyword detection)"
+    }
+  },
+
+  "types": {
+    "City": "id, name, country, description, imageUrl?, coordinates",
+    "Restaurant": "id, name, address, cityId, coordinates, distance?, rating, reviewCount, priceLevel, cuisineTypes, isOpenNow, weeklyHours?, famousFor, safeDishes, hours?, imageUrl?, photoReference?, placeId?, dataCachedAt?, reservationRequired?, reservationLeadDays?, reservationNotes?, type?",
+    "EnhancedRestaurant": "Restaurant + insights?, contextScore, scoreBreakdown?, mealType, routeContext, timeWarning?, urgency?, reservationUrgency?, validationWarning?, validationScore?",
+    "RestaurantRecommendation": "Restaurant + contextScore, touristTrapScore, mealType, routeContext, signatureDish?, localTip?",
+    "DailyItinerary": "id, date, cityId, attractions[], hotelLocation? {name, coordinates, source: user_provided|inferred_from_first_attraction}, createdAt, updatedAt",
+    "ItineraryAttraction": "id, name, estimatedTime, estimatedDuration, isPlaceholder, coordinates?, notes?",
+    "RoutePath": "points: RoutePoint[], totalDistance, estimatedDuration, routeSource?: osrm|fallback",
+    "RoutePoint": "coordinates, attractionId, estimatedTime?, type: start|attraction|transit|end",
+    "RoutingProfile": "corridorMeters, engine: osrm|graphhopper, detourRatio, cityWalkMultiplier, reason",
+    "ScoreBreakdown": "quality (0-25), authenticity (0-20), convenience (0-43), timing (0-15), curation (0-5), total (0-110), distanceScore (0-43), progressionScore (-15 to +5), hotelBonus (0 or +5)",
+    "RestaurantInsights": "signatureDish?, localTip?, touristTrapAnalysis, extractedAt, source: manual|ai|cache",
+    "SignatureDish": "name, price, description?",
+    "TokenUsage": "totalInputTokens, totalOutputTokens, parseCount, lastReset",
+    "DietaryPreferences": "vegetarian, vegan, glutenFree, dairyFree, nutAllergies, noBeef, halal, kosher, otherAllergies: string",
+    "Exhibit": "id, title, description, imageUrl?, category?, location?",
+    "Museum": "id, name, address, description, exhibits[]",
+    "Artwork": "id, title, artist, year, description, location {floor, room, coordinates? {x, y}}, imageUrl, imageCached?, museumId, estimatedViewingMinutes",
+    "Tour": "id, name, museumId, artworkIds[] (max 10), createdAt, optimizedRoute?: ArtworkRoute[], visitedArtworks[], isCompleted",
+    "ArtworkRoute": "artworkId, order, floor, estimatedCumulativeMinutes",
+    "UserFavorite": "exhibitId, timestamp",
+    "UserSettings": "dietaryPreferences, selectedCityId?",
+    "CachedCityData": "cityId, routeHash, mealType, recommendations[], generatedAt, expiresAt, cost",
+    "BoundingBox": "north, south, east, west",
+    "OSRMRoute": "code, routes[{geometry {coordinates[]}, distance, duration}]",
+    "MealTimeWindow": "meal: breakfast|lunch|dinner|none, windowStart, windowEnd, urgency",
+    "Landmark": "id, name, coordinates, aliases[], touristMagnitude (0-100)"
+  },
+
+  "files": {
+    "entryPoints": {
+      "app/_layout.tsx": "Root layout - Stack navigator, cache cleanup on startup, offline banner",
+      "app/index.tsx": "Redirect to /countries",
+      "App.tsx": "Expo entry point (unused with expo-router)",
+      "index.ts": "registerRootComponent entry"
+    },
+    "screens": {
+      "app/countries.tsx": "Country selection (France, Italy) with hero gradient and stats bar",
+      "app/countries/[countryCode].tsx": "City list for selected country, uses CityCard component",
+      "app/cities/[cityId]/index.tsx": "City hub - quick actions (itinerary, restaurants, exhibits) with gradient hero",
+      "app/cities/[cityId]/itinerary.tsx": "Itinerary creation via AI text parsing, meal break insertion, travel time display, Venice AI generation",
+      "app/cities/[cityId]/restaurants/index.tsx": "Restaurant recommendations: itinerary mode (Today's Route) and nearby mode (Near You Now)",
+      "app/cities/[cityId]/restaurants/[restaurantId].tsx": "Restaurant detail page with dietary info",
+      "app/cities/[cityId]/settings.tsx": "Dietary preference settings (8 toggles + text), cache management",
+      "app/cities/[cityId]/exhibits.tsx": "Museum exhibits entry — links to /exhibits/modern-art-gallery",
+      "app/debug-errors.tsx": "Error viewer — recent errors, stats, breadcrumbs, export, clear",
+      "app/exhibits/index.tsx": "Museum listing (Ancient Civilizations, Modern Art, Natural History)",
+      "app/exhibits/modern-art-gallery/index.tsx": "Modern Art Gallery museum list (Musee d'Orsay)",
+      "app/exhibits/modern-art-gallery/musee-orsay.tsx": "Musee d'Orsay — info, artworks grid, floor plan, tour access",
+      "app/exhibits/modern-art-gallery/musee-orsay/tours/index.tsx": "Saved tours list for Musee d'Orsay",
+      "app/exhibits/modern-art-gallery/musee-orsay/tours/builder.tsx": "Tour builder — select artworks (max 10), preview, optimize route, save",
+      "app/exhibits/modern-art-gallery/musee-orsay/tours/[tourId].tsx": "Tour execution — route list, floor plan, visited tracking",
+      "app/exhibits/modern-art-gallery/musee-orsay/artworks/[artworkId].tsx": "Artwork detail — image, info, location, offline download"
+    },
+    "layouts": {
+      "app/_layout.tsx": "Root Stack (index, cities, exhibits)",
+      "app/cities/_layout.tsx": "Cities Stack",
+      "app/cities/[cityId]/_layout.tsx": "City Tabs (Overview, Itinerary, Exhibits, Restaurants, Settings)",
+      "app/cities/[cityId]/restaurants/_layout.tsx": "Restaurants Stack",
+      "app/exhibits/_layout.tsx": "Exhibits Stack (index, modern-art-gallery)",
+      "app/exhibits/modern-art-gallery/_layout.tsx": "Modern Art Gallery Stack (index, musee-orsay)"
+    },
+    "services": {
+      "services/hybridRecommendationEngine.ts": "3-tier recommendation orchestrator (Manual->Cache->AI), cross-meal dedup, stale cache fallback, reRankForCurrentPosition",
+      "services/itineraryParser.ts": "AI-powered itinerary text parser (OpenAI via backend), token tracking with 2M limit, 60s fetch timeout",
+      "services/restaurantApiService.ts": "Google Places API wrapper (via backend proxy), route corridor search, web platform mock fallback",
+      "services/aiReviewAnalyzer.ts": "AI review insight extraction (signature dishes, tips, tourist trap scores), batch 5 concurrent",
+      "services/aiDataValidator.ts": "Validates AI-generated restaurant data quality (schema, coordinates, bounds) before caching",
+      "services/storageService.ts": "AsyncStorage wrapper — itineraries, caches, settings, token usage, geocoding, tours, exhibits, favorites, artwork cache, pinned cache",
+      "services/errorLogger.ts": "Error logging (last 50), breadcrumbs (last 100), performance tracking, stats, export (Sentry-ready)",
+      "services/locationService.ts": "Device GPS location service via expo-location, permission handling, distance formatting",
+      "services/geocodingService.ts": "Attraction name -> coordinates. Tier 1: landmark lookup (instant). Tier 2: cache. Tier 3: Google Geocoding API via backend",
+      "services/dishesService.ts": "Cuisine-to-dish mapping for dietary recommendations (French, Italian, Japanese, etc.)",
+      "services/networkService.ts": "Non-hook network status check (expo-network) for use in services outside React context"
+    },
+    "hooks": {
+      "hooks/useNetworkStatus.ts": "React hook monitoring network connectivity via expo-network, polls every 10 seconds"
+    },
+    "utils": {
+      "utils/recommendationRanker.ts": "Core scoring algorithm (v6): quality+authenticity+convenience+timing+curation scoring, breakfast directional zone, meal service filter, diversity filter",
+      "utils/routePathGenerator.ts": "OSRM route generation with 30-day caching + stale fallback, transit point interpolation, calculateDistance (Haversine)",
+      "utils/hoursChecker.ts": "isRestaurantOpen() from weeklyHours + getNextOpenTime() (human-readable next opening)",
+      "utils/routeCorridorSearch.ts": "Bounding box + perpendicular distance corridor filter (getRouteBoundingBox, filterByRouteProximity)",
+      "utils/routingProfileDetector.ts": "Auto-detect city routing profile from detour ratio, cached per city",
+      "utils/touristTrapDetector.ts": "Landmark proximity analysis — Paris, Rome, Venice (30 landmarks total)",
+      "utils/mealTimeResolver.ts": "European meal time windows, urgency calculation (upcoming/active/closing_soon/closed)",
+      "utils/mealTimeUtils.ts": "Meal time display helpers (labels, emojis, default times)",
+      "utils/mealBreakInserter.ts": "Auto-insert breakfast/lunch/dinner placeholders into itinerary (client-side deterministic, not AI)",
+      "utils/routeOptimizer.ts": "Museum tour route optimization (floor grouping, greedy nearest-neighbor, cumulative time)",
+      "utils/scoreExplanations.ts": "Human-readable score explanations for each scoring category",
+      "utils/timeCalculator.ts": "Sequential time calculation for itinerary (walking 5km/h, transit if >15min walk)"
+    },
+    "components": {
+      "components/RestaurantRecommendationCard.tsx": "Context-rich restaurant card (meal badge, score, route fit, signature dish, tourist trap warning). Memoized with React.memo",
+      "components/RestaurantCard.tsx": "Basic restaurant card (nearby mode) with dietary safe dish count",
+      "components/ScoreBreakdownModal.tsx": "Tappable score breakdown modal (5 components + progress bars)",
+      "components/CityCard.tsx": "City selection card with image and description",
+      "components/EmptyState.tsx": "Generic empty state with icon, title, message, optional action button",
+      "components/DietaryPreferenceToggle.tsx": "Dietary preference toggle switch with label and description",
+      "components/ExhibitCard.tsx": "Museum exhibit card",
+      "components/ArtworkCard.tsx": "Artwork display card (image, title, artist, floor/room)",
+      "components/TourCard.tsx": "Tour card (name, artwork count, duration, completion status)",
+      "components/TourRouteList.tsx": "Tour route list with order, floor, time, visited checkboxes",
+      "components/MapWithMarkers.tsx": "Map with custom markers",
+      "components/CustomMuseumMap.tsx": "Custom museum floor plan with artwork markers and floor selection",
+      "components/SimpleMuseumFloorPlan.tsx": "Simple museum floor plan display with room labels",
+      "components/ZoomableMap.tsx": "Native zoomable map (pinch-to-zoom, pan)",
+      "components/ZoomableMapWeb.tsx": "Web zoomable map (platform-specific implementation)",
+      "components/ArtworkMapMarker.tsx": "Artwork marker on floor plan (visited/unvisited states)"
+    },
+    "data": {
+      "data/cities.ts": "City definitions (Paris, Rome, Venice) with coordinates and descriptions",
+      "data/restaurants/paris.ts": "43 curated Paris establishments (25 restaurants, 12 bakeries, 5 patisseries, 1 fromagerie) with signature dishes, local tips, weeklyHours, reservation info",
+      "data/restaurants/rome.ts": "40 curated Rome establishments (25 restaurants, 10 bakeries, 5 patisseries) with signature dishes, local tips, weeklyHours",
+      "data/restaurants/venice.ts": "15 curated Venice establishments (4 bacari, 4 osterie, 4 trattorias, 1 bakery, 2 gelaterias) with weeklyHours, reservation info",
+      "data/landmarks/paris.ts": "10 Paris landmarks with tourist magnitude scores, fuzzy matching (0.8 threshold)",
+      "data/landmarks/rome.ts": "10 Rome landmarks with tourist magnitude scores (exact + alias matching only)",
+      "data/landmarks/venice.ts": "10 Venice landmarks with tourist magnitude scores (exact + alias matching only)",
+      "data/artworks/museeOrsay.ts": "20 famous artworks with floor plan coordinates (Floor 0/2/5), artist, year, description",
+      "data/mockRestaurants.ts": "Mock restaurant data for web platform development",
+      "data/sampleData.ts": "Sample exhibit data"
+    },
+    "config": {
+      "config/api.ts": "API config constants (search radius, min rating 4.2, min reviews 100, cache TTL 24h, rate limit 100ms, max 20 per search)",
+      "config/backend.ts": "Backend URL (localhost:3000) and API endpoints (ai, places, geocoding)"
+    },
+    "backend": {
+      "backend/server.js": "Express.js proxy server (OpenAI + Google Places + Geocoding API). X-API-Key auth, CORS, 45s OpenAI timeout, request logging"
+    },
+    "scripts": {
+      "scripts/fetch-real-hours.js": "One-time script to fetch real opening hours from Google Places API via backend proxy",
+      "scripts/apply-hours.js": "Apply fetched hours to data files (dry-run preview + --apply mode)"
+    }
+  },
+
+  "storageKeys": {
+    "@culture_guide:ai_cache:{cityId}:{routeHash}:{mealType}:v{SCORING_VERSION}": "AI recommendation cache (7 day TTL). __pinned flag prevents cleanup.",
+    "@culture_guide:restaurant_cache:{cityId}": "Google Places restaurant cache (24h TTL)",
+    "@culture_guide:itinerary:{cityId}:{date}": "User itinerary data",
+    "@culture_guide:itinerary_text:{cityId}:{date}": "Original user input text (preserves format on reload)",
+    "@culture_guide:routing_profile:{cityId}": "Cached routing profile",
+    "@culture_guide:settings": "User settings (dietary preferences)",
+    "@culture_guide:token_usage": "OpenAI token usage tracking (2M limit per trip)",
+    "@culture_guide:geocoding_cache": "Geocoding results (30 day TTL)",
+    "@culture_guide:tours": "Museum tour data",
+    "@culture_guide:exhibits": "Exhibit data",
+    "@culture_guide:favorites": "User favorite exhibits",
+    "@culture_guide:artwork_cache": "Artwork offline cache",
+    "@culture_guide:selected_city": "Last selected city",
+    "@culture_guide:user_location": "Cached user GPS location",
+    "@culture_guide:error_logs": "Error logs (last 50)",
+    "@culture_guide:breadcrumbs": "Debug breadcrumbs (last 100)",
+    "@culture_guide:map_cached": "Museum map cache flag",
+    "@culture_guide:map_data": "Museum map data"
+  },
+
+  "apiEndpoints": {
+    "backend": {
+      "POST /api/ai/parse-itinerary": "Parse itinerary text with OpenAI (45s timeout)",
+      "POST /api/ai/analyze-review": "Extract restaurant insights with OpenAI (batch 5 concurrent)",
+      "POST /api/places/search": "Google Places nearby search (via backend proxy)",
+      "GET /api/places/details/:placeId": "Google Place details + reviews",
+      "GET /api/places/photo/:photoReference": "Google Places photo proxy",
+      "POST /api/geocoding/lookup": "Google Geocoding for attraction coordinates",
+      "GET /health": "Health check (public, no auth)"
+    },
+    "external": {
+      "OSRM": "http://router.project-osrm.org/route/v1/foot/{coords}?overview=full&geometries=geojson"
+    }
+  },
+
+  "knownIssues": {
+    "fixed_v6": [
+      "Breakfast used route point INDEX for zone scoring — restaurant 180m from hotel could score -15 if nearest route point at 40% progression. Now uses physical distance + direction check."
+    ],
+    "fixed_v5": [
+      "Dinner restaurants near hotel penalized -15 instead of +5 (route is one-way, hotel at progression=0)",
+      "Bakeries/patisseries appearing in dinner recommendations, restaurants in breakfast"
+    ],
+    "fixed_v1_5_1": [
+      "No offline resilience — Tier 3 failure was fatal. Now falls back to stale cache.",
+      "OSRM routes re-fetched every session. Now cached 30 days with stale fallback."
+    ],
+    "fixed_v1_3_2": [
+      "Fuzzy matching threshold 0.6 caused false positives (Atlantis matched Pantheon). Raised to 0.8."
+    ],
+    "limitations": [
+      "No hotel-end point in route (one-way route design)",
+      "Rome landmarks use exact + alias matching only (no fuzzy matching)",
+      "Web platform uses mock restaurant data (CORS limitation with Google Places API)"
+    ]
+  }
+}

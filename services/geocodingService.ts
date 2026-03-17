@@ -1,6 +1,26 @@
-import { findLandmarkByName } from '../data/landmarks/paris';
+import { findLandmarkByName as findParisLandmark, Landmark, PARIS_LANDMARKS } from '../data/landmarks/paris';
+import { ROME_LANDMARKS } from '../data/landmarks/rome';
+import { VENICE_LANDMARKS } from '../data/landmarks/venice';
+
+const ALL_LANDMARKS: Record<string, Landmark[]> = {
+  paris: PARIS_LANDMARKS,
+  rome: ROME_LANDMARKS,
+  venice: VENICE_LANDMARKS,
+};
+
+function findLandmarkByNameInCity(name: string, cityId: string): Landmark | null {
+  const landmarks = ALL_LANDMARKS[cityId];
+  if (!landmarks) return findParisLandmark(name); // fallback to Paris for backward compat
+  const normalized = name.toLowerCase().trim();
+  for (const landmark of landmarks) {
+    if (landmark.name.toLowerCase() === normalized) return landmark;
+    if (landmark.aliases.some(a => a.toLowerCase() === normalized)) return landmark;
+  }
+  return null;
+}
 import { storageService } from './storageService';
-import OpenAI from 'openai';
+import { BACKEND_URL, API_KEY } from '../config/backend';
+// import OpenAI from 'openai'; // Now using backend proxy
 
 export interface Coordinates {
   latitude: number;
@@ -47,10 +67,10 @@ export async function geocodeAttraction(
 
   console.log('[geocodingService] Geocoding attraction:', attractionName, 'in', cityId);
 
-  // Tier 1: Local landmark database (instant, free) - Only Paris for now
-  const landmark = findLandmarkByName(attractionName);
+  // Tier 1: Local landmark database (instant, free) - Paris, Rome, Venice
+  const landmark = findLandmarkByNameInCity(attractionName, cityId);
   if (landmark) {
-    console.log('[geocodingService] ✅ Found in Paris landmarks database:', landmark.name);
+    console.log('[geocodingService] ✅ Found in landmarks database:', landmark.name);
     return landmark.coordinates;
   }
 
@@ -180,6 +200,12 @@ async function geocodeWithAI(
   attractionName: string,
   cityId: string
 ): Promise<EnhancedCoordinates | null> {
+  // AI Geocoding temporarily disabled - falls back to Google API
+  // TODO: Implement backend endpoint for AI-powered geocoding
+  console.log('[geocodingService] AI geocoding disabled, falling back to Google API');
+  return null;
+
+  /* Original AI geocoding code - disabled for security
   const apiKey = process.env.EXPO_PUBLIC_OPENAI_API_KEY;
 
   if (!apiKey) {
@@ -278,6 +304,7 @@ If you cannot identify the attraction, set confidence to "low".`;
     console.error('[geocodingService] AI geocoding error:', error);
     return null;
   }
+  */
 }
 
 /**
@@ -314,22 +341,28 @@ async function geocodeWithGoogleAPI(
   attractionName: string,
   cityId: string
 ): Promise<Coordinates | null> {
-  const apiKey = process.env.EXPO_PUBLIC_GOOGLE_MAPS_API_KEY;
-
-  if (!apiKey) {
-    console.warn('[geocodingService] Google Maps API key not configured');
-    return null;
-  }
-
   // Get city name for better geocoding results
   const cityName = getCityName(cityId);
-  const query = encodeURIComponent(`${attractionName}, ${cityName}`);
+  const address = `${attractionName}, ${cityName}`;
 
   try {
-    const url = `https://maps.googleapis.com/maps/api/geocode/json?address=${query}&key=${apiKey}`;
-    console.log('[geocodingService] Calling Google API for:', attractionName);
+    console.log('[geocodingService] Calling backend API for:', attractionName);
 
-    const response = await fetch(url);
+    // Call backend API proxy
+    const response = await fetch(`${BACKEND_URL}/api/geocoding/lookup`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-API-Key': API_KEY,
+      },
+      body: JSON.stringify({ address }),
+    });
+
+    if (!response.ok) {
+      console.warn('[geocodingService] Backend API error:', response.statusText);
+      return null;
+    }
+
     const data = await response.json();
 
     if (data.status === 'OK' && data.results.length > 0) {
@@ -343,7 +376,7 @@ async function geocodeWithGoogleAPI(
       return null;
     }
   } catch (error) {
-    console.error('[geocodingService] Google API error:', error);
+    console.error('[geocodingService] Backend API error:', error);
     return null;
   }
 }
@@ -416,6 +449,44 @@ export async function clearExpiredCache(): Promise<void> {
     }
   } catch (error) {
     console.error('[geocodingService] Error clearing cache:', error);
+  }
+}
+
+/**
+ * Clear a specific geocoding cache entry by city and attraction name.
+ * Use when a cached geocode is wrong (e.g., wrong hotel location).
+ */
+export async function clearCacheEntry(cityId: string, attractionName: string): Promise<boolean> {
+  try {
+    const cache = await loadCache();
+    const cacheKey = `${cityId}:${attractionName.toLowerCase().trim()}`;
+    if (cache[cacheKey]) {
+      console.log(`[geocodingService] Clearing cache entry: ${cacheKey} (was ${JSON.stringify(cache[cacheKey].coordinates)})`);
+      delete cache[cacheKey];
+      await saveCache(cache);
+      return true;
+    }
+    console.log(`[geocodingService] No cache entry found for: ${cacheKey}`);
+    return false;
+  } catch (error) {
+    console.error('[geocodingService] Error clearing cache entry:', error);
+    return false;
+  }
+}
+
+/**
+ * Clear ALL geocoding cache entries. Use for full reset.
+ */
+export async function clearAllGeocodingCache(): Promise<number> {
+  try {
+    const cache = await loadCache();
+    const count = Object.keys(cache).length;
+    await saveCache({});
+    console.log(`[geocodingService] Cleared all ${count} geocoding cache entries`);
+    return count;
+  } catch (error) {
+    console.error('[geocodingService] Error clearing all cache:', error);
+    return 0;
   }
 }
 

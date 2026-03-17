@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html>
+<head>
+<title>CultureGuide - Expo QR</title>
+<style>
+body { font-family: -apple-system, sans-serif; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; background: #1a1a2e; color: #eee; }
+.card { text-align: center; background: #16213e; padding: 40px; border-radius: 16px; box-shadow: 0 8px 32px rgba(0,0,0,0.3); }
+h1 { margin: 0 0 8px; font-size: 24px; }
+p { margin: 0 0 20px; color: #aaa; font-size: 14px; }
+#qr { background: white; padding: 16px; border-radius: 12px; display: inline-block; }
+.url { margin-top: 16px; font-family: monospace; font-size: 12px; color: #7ec8e3; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>CultureGuide</h1>
+  <p>Scan with Expo Go app</p>
+  <div id="qr"></div>
+  <div class="url" id="url"></div>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js"></script>
+<script>
+const ip = '192.168.68.51';
+const port = 8081;
+const url = `exp://${ip}:${port}`;
+const qr = qrcode(0, 'M');
+qr.addData(url);
+qr.make();
+document.getElementById('qr').innerHTML = qr.createSvgTag({ cellSize: 6, margin: 0 });
+document.getElementById('url').textContent = url;
+</script>
+</body>
+</html>

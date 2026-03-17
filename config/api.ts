@@ -5,8 +5,9 @@
  */
 
 export const API_CONFIG = {
-  // Google Places API Key (set in .env.local)
-  GOOGLE_PLACES_API_KEY: process.env.EXPO_PUBLIC_GOOGLE_PLACES_API_KEY || '',
+  // Google Places API Key - NOW SECURED IN BACKEND
+  // This is kept for backward compatibility with mock data on web platform
+  GOOGLE_PLACES_API_KEY: process.env.EXPO_PUBLIC_GOOGLE_PLACES_API_KEY || 'backend-secured',
 
   // Search parameters
   SEARCH_RADIUS_METERS: 5000, // 5km radius from user location

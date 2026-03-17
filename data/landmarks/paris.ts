@@ -33,7 +33,7 @@ export const PARIS_LANDMARKS: Landmark[] = [
     id: 'arc-de-triomphe',
     name: 'Arc de Triomphe',
     coordinates: { latitude: 48.8738, longitude: 2.2950 },
-    aliases: ['Arc de Triomphe de l\'Étoile', 'Triomphe', 'arc de triomphe'],
+    aliases: ['Arc de Triomphe de l\'Étoile', 'Triomphe', 'arc de triomphe', 'arch de triomphe', 'arc de triumph', 'arch de triumph', 'arc triomphe', 'arch', 'the arc'],
     touristMagnitude: 85
   },
   {
@@ -81,22 +81,68 @@ export const PARIS_LANDMARKS: Landmark[] = [
 ];
 
 /**
- * Find a landmark by name (case-insensitive, supports aliases)
+ * Simple string similarity (Levenshtein-like) for fuzzy matching
+ */
+function similarity(str1: string, str2: string): number {
+  const longer = str1.length > str2.length ? str1 : str2;
+  const shorter = str1.length > str2.length ? str2 : str1;
+
+  if (longer.length === 0) return 1.0;
+
+  // Check if shorter is contained in longer
+  if (longer.includes(shorter)) return 0.8;
+
+  // Calculate simple character-based similarity
+  let matches = 0;
+  for (let i = 0; i < shorter.length; i++) {
+    if (longer.includes(shorter[i])) matches++;
+  }
+
+  return matches / longer.length;
+}
+
+/**
+ * Find a landmark by name (case-insensitive, supports aliases, fuzzy matching)
  */
 export function findLandmarkByName(name: string): Landmark | null {
   const normalized = name.toLowerCase().trim();
 
-  return (
-    PARIS_LANDMARKS.find((landmark) => {
-      // Check main name
-      if (landmark.name.toLowerCase() === normalized) {
-        return true;
-      }
+  // Try exact match first
+  const exactMatch = PARIS_LANDMARKS.find((landmark) => {
+    // Check main name
+    if (landmark.name.toLowerCase() === normalized) {
+      return true;
+    }
 
-      // Check aliases
-      return landmark.aliases.some((alias) => alias.toLowerCase() === normalized);
-    }) || null
-  );
+    // Check aliases
+    return landmark.aliases.some((alias) => alias.toLowerCase() === normalized);
+  });
+
+  if (exactMatch) return exactMatch;
+
+  // Try fuzzy match with threshold
+  let bestMatch: Landmark | null = null;
+  let bestScore = 0;
+
+  for (const landmark of PARIS_LANDMARKS) {
+    // Check similarity with main name
+    const nameScore = similarity(normalized, landmark.name.toLowerCase());
+    if (nameScore > bestScore && nameScore > 0.8) {
+      bestScore = nameScore;
+      bestMatch = landmark;
+    }
+
+    // Check similarity with aliases
+    for (const alias of landmark.aliases) {
+      const aliasScore = similarity(normalized, alias.toLowerCase());
+      if (aliasScore > bestScore && aliasScore > 0.8) {
+        bestScore = aliasScore;
+        bestMatch = landmark;
+      }
+    }
+  }
+
+  return bestMatch;
 }
 
 /**

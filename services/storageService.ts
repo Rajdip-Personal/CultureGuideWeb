@@ -1,5 +1,6 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Tour, UserSettings, DietaryPreferences, Restaurant, DailyItinerary, TokenUsage } from '../types';
+import { SCORING_VERSION } from '../utils/recommendationRanker';
 
 const EXHIBITS_KEY = '@culture_guide:exhibits';
 const FAVORITES_KEY = '@culture_guide:favorites';
@@ -445,7 +446,10 @@ export const storageService = {
         id: itinerary.id,
         date: itinerary.date,
         cityId: itinerary.cityId,
-        attractionCount: itinerary.attractions.length
+        attractionCount: itinerary.attractions.length,
+        hasHotel: !!itinerary.hotelLocation,
+        hotelName: itinerary.hotelLocation?.name,
+        hotelSource: itinerary.hotelLocation?.source
       });
       await AsyncStorage.setItem(key, JSON.stringify(itinerary));
       console.log('[storageService] ✅ Itinerary saved successfully');
@@ -466,7 +470,10 @@ export const storageService = {
           id: parsed.id,
           date: parsed.date,
           cityId: parsed.cityId,
-          attractionCount: parsed.attractions?.length || 0
+          attractionCount: parsed.attractions?.length || 0,
+          hasHotel: !!parsed.hotelLocation,
+          hotelName: parsed.hotelLocation?.name,
+          hotelSource: parsed.hotelLocation?.source
         });
         return parsed;
       } else {
@@ -627,6 +634,368 @@ export const storageService = {
       await AsyncStorage.setItem(key, value);
     } catch (error) {
       console.error(`Error setting item ${key}:`, error);
+    }
+  },
+
+  async removeItem(key: string): Promise<void> {
+    try {
+      await AsyncStorage.removeItem(key);
+    } catch (error) {
+      console.error(`Error removing item ${key}:`, error);
+    }
+  },
+
+  /**
+   * Clear expired cache entries and old scoring version entries
+   * Runs on app startup to prevent AsyncStorage from hitting 6MB limit
+   *
+   * @returns Stats about deleted entries
+   */
+  async clearExpiredCache(): Promise<{
+    deletedCount: number;
+    freedKeys: string[];
+    errors: string[];
+  }> {
+    const freedKeys: string[] = [];
+    const errors: string[] = [];
+    let expiredCount = 0;
+    let oldVersionCount = 0;
+
+    try {
+      console.log('[StorageService] Starting cache cleanup...');
+
+      // Get all keys from AsyncStorage
+      const allKeys = await AsyncStorage.getAllKeys();
+      console.log(`[StorageService] Scanning ${allKeys.length} keys for cleanup`);
+
+      for (const key of allKeys) {
+        try {
+          // Skip permanent keys (dietary preferences, itineraries, settings, etc.)
+          if (
+            key.includes('dietary_preferences') ||
+            key.startsWith(ITINERARY_KEY_PREFIX) ||
+            key.startsWith('@culture_guide:itinerary') ||
+            key === SETTINGS_KEY ||
+            key === TOURS_KEY ||
+            key === SELECTED_CITY_KEY ||
+            key === TOKEN_USAGE_KEY ||
+            key === GEOCODING_CACHE_KEY ||
+            key.includes('routing_profile')
+          ) {
+            continue; // Never delete permanent keys
+          }
+
+          // Check AI cache entries
+          if (key.startsWith('@culture_guide:ai_cache:')) {
+            // Skip pinned entries (protected by "Download for Offline")
+            const rawValue = await AsyncStorage.getItem(key);
+            if (rawValue) {
+              try {
+                const wrapper = JSON.parse(rawValue);
+                if (wrapper.__pinned === true) continue;
+              } catch {
+                // Not valid JSON — will be handled below
+              }
+            }
+
+            // Check for old scoring version
+            if (!key.includes(`:v${SCORING_VERSION}`)) {
+              await AsyncStorage.removeItem(key);
+              freedKeys.push(key);
+              oldVersionCount++;
+              continue;
+            }
+
+            // Check expiration
+            if (rawValue) {
+              try {
+                const parsed = JSON.parse(rawValue);
+                if (parsed.expiresAt && parsed.expiresAt < Date.now()) {
+                  await AsyncStorage.removeItem(key);
+                  freedKeys.push(key);
+                  expiredCount++;
+                }
+              } catch (parseError) {
+                // Invalid JSON, treat as expired
+                await AsyncStorage.removeItem(key);
+                freedKeys.push(key);
+                expiredCount++;
+              }
+            }
+          }
+
+          // Check restaurant cache entries
+          if (key.startsWith('@culture_guide:restaurant_cache:')) {
+            const value = await AsyncStorage.getItem(key);
+            if (value) {
+              try {
+                const parsed = JSON.parse(value);
+                // Check expiration (24 hour TTL)
+                if (parsed.timestamp && (Date.now() - parsed.timestamp) > (24 * 60 * 60 * 1000)) {
+                  await AsyncStorage.removeItem(key);
+                  freedKeys.push(key);
+                  expiredCount++;
+                } else if (!parsed.timestamp) {
+                  // No timestamp field, treat as expired
+                  await AsyncStorage.removeItem(key);
+                  freedKeys.push(key);
+                  expiredCount++;
+                }
+              } catch (parseError) {
+                // Invalid JSON, treat as expired
+                await AsyncStorage.removeItem(key);
+                freedKeys.push(key);
+                expiredCount++;
+              }
+            }
+          }
+        } catch (error) {
+          // Log error but continue processing other keys
+          const errorMsg = `Failed to process key ${key}: ${error}`;
+          errors.push(errorMsg);
+          console.warn(`[StorageService] ${errorMsg}`);
+        }
+      }
+
+      const deletedCount = expiredCount + oldVersionCount;
+      console.log(`[StorageService] Cache cleanup: deleted ${expiredCount} expired entries`);
+      console.log(`[StorageService] Cache cleanup: deleted ${oldVersionCount} old scoring version entries`);
+      console.log(`[StorageService] Cache cleanup complete: ${deletedCount} total entries deleted`);
+
+      return {
+        deletedCount,
+        freedKeys,
+        errors
+      };
+    } catch (error) {
+      console.error('[StorageService] Cache cleanup failed:', error);
+      errors.push(`Fatal error: ${error}`);
+      return {
+        deletedCount: freedKeys.length,
+        freedKeys,
+        errors
+      };
+    }
+  },
+
+  /**
+   * Get storage statistics
+   * Useful for debugging storage issues
+   *
+   * @returns Storage stats including key counts and estimated size
+   */
+  async getStorageStats(): Promise<{
+    totalKeys: number;
+    aiCacheKeys: number;
+    restaurantCacheKeys: number;
+    otherKeys: number;
+    estimatedSizeBytes: number;
+  }> {
+    try {
+      const allKeys = await AsyncStorage.getAllKeys();
+      let aiCacheKeys = 0;
+      let restaurantCacheKeys = 0;
+      let estimatedSizeBytes = 0;
+
+      for (const key of allKeys) {
+        if (key.startsWith('@culture_guide:ai_cache:')) {
+          aiCacheKeys++;
+        } else if (key.startsWith('@culture_guide:restaurant_cache:')) {
+          restaurantCacheKeys++;
+        }
+
+        // Estimate size by getting value length
+        try {
+          const value = await AsyncStorage.getItem(key);
+          if (value) {
+            estimatedSizeBytes += key.length + value.length;
+          }
+        } catch (error) {
+          console.warn(`[StorageService] Failed to get size for key ${key}`);
+        }
+      }
+
+      const otherKeys = allKeys.length - aiCacheKeys - restaurantCacheKeys;
+      const estimatedKB = (estimatedSizeBytes / 1024).toFixed(2);
+
+      console.log(`[StorageService] Storage stats: ${allKeys.length} keys, ~${estimatedKB}KB estimated`);
+      console.log(`[StorageService]   - AI cache: ${aiCacheKeys} keys`);
+      console.log(`[StorageService]   - Restaurant cache: ${restaurantCacheKeys} keys`);
+      console.log(`[StorageService]   - Other: ${otherKeys} keys`);
+
+      return {
+        totalKeys: allKeys.length,
+        aiCacheKeys,
+        restaurantCacheKeys,
+        otherKeys,
+        estimatedSizeBytes
+      };
+    } catch (error) {
+      console.error('[StorageService] Failed to get storage stats:', error);
+      return {
+        totalKeys: 0,
+        aiCacheKeys: 0,
+        restaurantCacheKeys: 0,
+        otherKeys: 0,
+        estimatedSizeBytes: 0
+      };
+    }
+  },
+
+  /**
+   * Clear all cache for a specific city
+   * Used by "Clear Cache & Regenerate" button
+   *
+   * @param cityId - City identifier (e.g., "paris", "venice", "rome")
+   * @returns Number of deleted entries
+   */
+  async clearAllCityCache(cityId: string): Promise<number> {
+    try {
+      console.log(`[StorageService] Clearing all cache for cityId=${cityId}`);
+
+      const allKeys = await AsyncStorage.getAllKeys();
+      const keysToDelete: string[] = [];
+
+      for (const key of allKeys) {
+        // Match AI cache entries for this city
+        if (key.startsWith(`@culture_guide:ai_cache:${cityId}:`)) {
+          keysToDelete.push(key);
+        }
+        // Match restaurant cache entries for this city
+        if (key === `@culture_guide:restaurant_cache:${cityId}`) {
+          keysToDelete.push(key);
+        }
+      }
+
+      if (keysToDelete.length > 0) {
+        await AsyncStorage.multiRemove(keysToDelete);
+        console.log(`[StorageService] Cleared all cache for cityId=${cityId}: ${keysToDelete.length} entries`);
+      } else {
+        console.log(`[StorageService] No cache entries found for cityId=${cityId}`);
+      }
+
+      return keysToDelete.length;
+    } catch (error) {
+      console.error(`[StorageService] Failed to clear cache for cityId=${cityId}:`, error);
+      return 0;
+    }
+  },
+
+  /**
+   * Find ANY cached recommendations for a city+meal, even if expired or from old scoring versions.
+   * Used as a last-resort fallback when Tier 3 AI generation fails (offline/network error).
+   *
+   * Searches all AsyncStorage keys matching the pattern:
+   *   @culture_guide:ai_cache:{cityId}:*:{mealType}:v*
+   *
+   * Returns the freshest cache entry found (preferring non-expired over expired).
+   */
+  async findAnyCacheForMeal(
+    cityId: string,
+    mealType: string
+  ): Promise<{
+    recommendations: any[];
+    isStale: boolean;
+    staleCacheWarning?: string;
+    generatedAt: number;
+  } | null> {
+    try {
+      const allKeys = await AsyncStorage.getAllKeys();
+
+      // Filter keys matching this city and meal type (any route hash, any version)
+      const matchingKeys = allKeys.filter(key => {
+        const prefix = `@culture_guide:ai_cache:${cityId}:`;
+        if (!key.startsWith(prefix)) return false;
+        // Key format: @culture_guide:ai_cache:{cityId}:{routeHash}:{mealType}:v{version}
+        const remainder = key.slice(prefix.length); // routeHash:mealType:vN
+        const parts = remainder.split(':');
+        // parts = [routeHash, mealType, vN]
+        return parts.length >= 2 && parts[1] === mealType;
+      });
+
+      if (matchingKeys.length === 0) return null;
+
+      // Parse all matching entries
+      let bestFresh: { recommendations: any[]; generatedAt: number } | null = null;
+      let bestStale: { recommendations: any[]; generatedAt: number; expiresAt: number } | null = null;
+
+      for (const key of matchingKeys) {
+        const raw = await AsyncStorage.getItem(key);
+        if (!raw) continue;
+
+        try {
+          let data = JSON.parse(raw);
+
+          // Unwrap pinned entries: { __pinned: true, data: "..." }
+          if (data.__pinned === true && data.data) {
+            data = JSON.parse(data.data);
+          }
+
+          if (!data.recommendations || data.recommendations.length === 0) continue;
+
+          const isFresh = data.expiresAt && data.expiresAt > Date.now();
+
+          if (isFresh) {
+            if (!bestFresh || data.generatedAt > bestFresh.generatedAt) {
+              bestFresh = { recommendations: data.recommendations, generatedAt: data.generatedAt };
+            }
+          } else {
+            if (!bestStale || data.generatedAt > bestStale.generatedAt) {
+              bestStale = { recommendations: data.recommendations, generatedAt: data.generatedAt, expiresAt: data.expiresAt };
+            }
+          }
+        } catch {
+          // Skip unparseable entries
+        }
+      }
+
+      // Prefer fresh over stale
+      if (bestFresh) {
+        return {
+          recommendations: bestFresh.recommendations,
+          isStale: false,
+          generatedAt: bestFresh.generatedAt,
+        };
+      }
+
+      if (bestStale) {
+        const ageMs = Date.now() - bestStale.generatedAt;
+        const ageHours = Math.round(ageMs / 3600000);
+        return {
+          recommendations: bestStale.recommendations,
+          isStale: true,
+          staleCacheWarning: `Using cached data from ${ageHours} hour${ageHours !== 1 ? 's' : ''} ago (offline fallback)`,
+          generatedAt: bestStale.generatedAt,
+        };
+      }
+
+      return null;
+    } catch (error) {
+      console.error('[StorageService] findAnyCacheForMeal failed:', error);
+      return null;
+    }
+  },
+
+  /**
+   * Store a cache entry with a pinned flag so clearExpiredCache won't delete it.
+   * Used by cache warmer for "Download for Offline" functionality.
+   */
+  async setPinnedCache(key: string, data: string): Promise<void> {
+    const wrapper = JSON.stringify({ __pinned: true, data });
+    await AsyncStorage.setItem(key, wrapper);
+  },
+
+  /**
+   * Check if a cache entry is pinned (protected from cleanup).
+   */
+  async isPinned(key: string): Promise<boolean> {
+    try {
+      const raw = await AsyncStorage.getItem(key);
+      if (!raw) return false;
+      const parsed = JSON.parse(raw);
+      return parsed.__pinned === true;
+    } catch {
+      return false;
     }
   },
 };

@@ -1,6 +1,14 @@
 import { Restaurant } from '../types';
-import { PARIS_LANDMARKS } from '../data/landmarks/paris';
+import { PARIS_LANDMARKS, Landmark } from '../data/landmarks/paris';
+import { ROME_LANDMARKS } from '../data/landmarks/rome';
+import { VENICE_LANDMARKS } from '../data/landmarks/venice';
 import { calculateDistance } from './routePathGenerator';
+
+const LANDMARKS_BY_CITY: Record<string, Landmark[]> = {
+  paris: PARIS_LANDMARKS,
+  rome: ROME_LANDMARKS,
+  venice: VENICE_LANDMARKS,
+};
 
 /**
  * Tourist Trap Detector
@@ -39,7 +47,7 @@ export function calculateTouristTrapScore(
   console.log('[touristTrapDetector] Analyzing:', restaurant.name);
 
   // Find nearest landmark
-  const landmarks = cityId === 'paris' ? PARIS_LANDMARKS : [];
+  const landmarks = LANDMARKS_BY_CITY[cityId] || [];
   const nearestLandmark = findNearestLandmark(restaurant.coordinates, landmarks);
 
   // Calculate individual factor scores

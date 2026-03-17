@@ -1,0 +1,434 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>CultureGuide QR Code</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    background: #1a1a2e;
+    color: #eee;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 40px 20px;
+  }
+  h1 { font-size: 24px; margin-bottom: 8px; }
+  .subtitle { color: #888; margin-bottom: 30px; font-size: 14px; }
+  .qr-container {
+    background: white;
+    padding: 20px;
+    border-radius: 16px;
+    margin-bottom: 30px;
+    box-shadow: 0 8px 32px rgba(0,0,0,0.3);
+  }
+  canvas { display: block; }
+  .url-display {
+    background: #16213e;
+    padding: 12px 20px;
+    border-radius: 8px;
+    font-family: monospace;
+    font-size: 16px;
+    color: #4ecca3;
+    margin-bottom: 24px;
+    word-break: break-all;
+    text-align: center;
+  }
+  .presets {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    justify-content: center;
+    margin-bottom: 24px;
+  }
+  button {
+    background: #16213e;
+    color: #eee;
+    border: 1px solid #333;
+    padding: 10px 18px;
+    border-radius: 8px;
+    cursor: pointer;
+    font-size: 14px;
+    transition: all 0.2s;
+  }
+  button:hover { background: #1a3a5c; border-color: #4ecca3; }
+  button.active { background: #4ecca3; color: #1a1a2e; border-color: #4ecca3; font-weight: 600; }
+  .custom-input {
+    display: flex;
+    gap: 10px;
+    margin-bottom: 20px;
+    width: 100%;
+    max-width: 500px;
+  }
+  input {
+    flex: 1;
+    background: #16213e;
+    border: 1px solid #333;
+    color: #eee;
+    padding: 10px 14px;
+    border-radius: 8px;
+    font-size: 14px;
+    font-family: monospace;
+  }
+  input:focus { outline: none; border-color: #4ecca3; }
+  .instructions {
+    background: #16213e;
+    padding: 16px 20px;
+    border-radius: 8px;
+    max-width: 500px;
+    font-size: 13px;
+    line-height: 1.6;
+    color: #aaa;
+  }
+  .instructions strong { color: #4ecca3; }
+</style>
+</head>
+<body>
+
+<h1>CultureGuide - Test QR Code</h1>
+<p class="subtitle">Scan with Expo Go app on your phone</p>
+
+<div class="qr-container">
+  <canvas id="qr"></canvas>
+</div>
+
+<div class="url-display" id="urlDisplay"></div>
+
+<div class="presets">
+  <button onclick="setUrl('expo')" id="btn-expo">Expo Dev (8081)</button>
+  <button onclick="setUrl('expo2')" id="btn-expo2">Expo Dev (8082)</button>
+  <button onclick="setUrl('web')" id="btn-web">Web (8081)</button>
+  <button onclick="setUrl('backend')" id="btn-backend">Backend Health</button>
+</div>
+
+<div class="custom-input">
+  <input type="text" id="customUrl" placeholder="Custom URL..." onkeydown="if(event.key==='Enter') setUrl('custom')">
+  <button onclick="setUrl('custom')">Generate</button>
+</div>
+
+<div class="instructions">
+  <strong>How to test:</strong><br>
+  1. Start Expo: <code>npx expo start</code> in CultureGuide/<br>
+  2. Open Expo Go on your phone (same WiFi network)<br>
+  3. Scan this QR code with your phone camera<br>
+  4. The app should load in Expo Go<br><br>
+  <strong>Backend:</strong> <code>cd backend && npm run dev</code> (port 3000)
+</div>
+
+<script>
+// Minimal QR Code generator (no external dependencies)
+// Based on qr-creator pattern — generates QR codes on canvas
+const QR = (() => {
+  // QR Code generator adapted for inline use
+  function generate(text, canvas, size) {
+    const modules = encode(text);
+    const n = modules.length;
+    const scale = Math.floor(size / n);
+    canvas.width = canvas.height = n * scale;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = '#000000';
+    for (let y = 0; y < n; y++) {
+      for (let x = 0; x < n; x++) {
+        if (modules[y][x]) {
+          ctx.fillRect(x * scale, y * scale, scale, scale);
+        }
+      }
+    }
+  }
+
+  // Simple QR encoder (Version 1-6, Mode: Byte, ECC: L)
+  function encode(text) {
+    const data = new TextEncoder().encode(text);
+    const len = data.length;
+    // Pick smallest version that fits
+    const capacities = [0, 17, 32, 53, 78, 106, 134]; // byte mode, ECC L
+    let version = 1;
+    for (let v = 1; v <= 6; v++) {
+      if (len <= capacities[v]) { version = v; break; }
+      if (v === 6 && len > capacities[6]) version = 6;
+    }
+    const size = version * 4 + 17;
+    const modules = Array.from({length: size}, () => Array(size).fill(null));
+    const reserved = Array.from({length: size}, () => Array(size).fill(false));
+
+    // Place finder patterns
+    placeFinder(modules, reserved, 0, 0);
+    placeFinder(modules, reserved, size - 7, 0);
+    placeFinder(modules, reserved, 0, size - 7);
+
+    // Timing patterns
+    for (let i = 8; i < size - 8; i++) {
+      set(modules, reserved, 6, i, i % 2 === 0);
+      set(modules, reserved, i, 6, i % 2 === 0);
+    }
+
+    // Alignment pattern (version >= 2)
+    if (version >= 2) {
+      const pos = alignmentPositions(version);
+      for (const r of pos) {
+        for (const c of pos) {
+          if (reserved[r] && reserved[r][c]) continue;
+          placeAlignment(modules, reserved, r, c);
+        }
+      }
+    }
+
+    // Format info placeholder
+    for (let i = 0; i < 9; i++) {
+      if (i < size) { reserve(reserved, 8, i); reserve(reserved, i, 8); }
+      if (size - 1 - i >= 0) { reserve(reserved, 8, size - 1 - i); reserve(reserved, size - 1 - i, 8); }
+    }
+    set(modules, reserved, size - 8, 8, true); // dark module
+
+    // Version info (version >= 7) - skip for small versions
+
+    // Encode data
+    const bits = encodeData(data, version);
+
+    // Place data bits
+    placeData(modules, reserved, bits, size);
+
+    // Apply mask 0 (checkerboard)
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        if (!reserved[y][x] && (y + x) % 2 === 0) {
+          modules[y][x] = !modules[y][x];
+        }
+      }
+    }
+
+    // Place format info for mask 0, ECC L
+    placeFormat(modules, size, 0, 1); // mask=0, ecl=L(1)
+
+    return modules;
+  }
+
+  function set(mod, res, r, c, val) {
+    if (r >= 0 && r < mod.length && c >= 0 && c < mod[0].length) {
+      mod[r][c] = val;
+      res[r][c] = true;
+    }
+  }
+
+  function reserve(res, r, c) {
+    if (r >= 0 && r < res.length && c >= 0 && c < res[0].length) res[r][c] = true;
+  }
+
+  function placeFinder(mod, res, row, col) {
+    for (let r = -1; r <= 7; r++) {
+      for (let c = -1; c <= 7; c++) {
+        const rr = row + r, cc = col + c;
+        if (rr < 0 || rr >= mod.length || cc < 0 || cc >= mod[0].length) continue;
+        const inOuter = r === 0 || r === 6 || c === 0 || c === 6;
+        const inInner = r >= 2 && r <= 4 && c >= 2 && c <= 4;
+        const inBorder = r === -1 || r === 7 || c === -1 || c === 7;
+        set(mod, res, rr, cc, !inBorder && (inOuter || inInner));
+      }
+    }
+  }
+
+  function placeAlignment(mod, res, row, col) {
+    for (let r = -2; r <= 2; r++) {
+      for (let c = -2; c <= 2; c++) {
+        const rr = row + r, cc = col + c;
+        if (rr < 0 || rr >= mod.length || cc < 0 || cc >= mod[0].length) continue;
+        set(mod, res, rr, cc, Math.abs(r) === 2 || Math.abs(c) === 2 || (r === 0 && c === 0));
+      }
+    }
+  }
+
+  function alignmentPositions(version) {
+    if (version === 1) return [];
+    const pos = [6];
+    const last = version * 4 + 10;
+    if (version >= 2) pos.push(last);
+    return pos;
+  }
+
+  function encodeData(data, version) {
+    const capacity = [0, 19, 34, 55, 80, 108, 136][version]; // total data codewords for ECC L
+    const bits = [];
+
+    // Mode indicator: byte mode = 0100
+    bits.push(0, 1, 0, 0);
+
+    // Character count (8 bits for version 1-9)
+    const countBits = version <= 9 ? 8 : 16;
+    for (let i = countBits - 1; i >= 0; i--) bits.push((data.length >> i) & 1);
+
+    // Data
+    for (const byte of data) {
+      for (let i = 7; i >= 0; i--) bits.push((byte >> i) & 1);
+    }
+
+    // Terminator
+    const totalBits = capacity * 8;
+    for (let i = 0; i < 4 && bits.length < totalBits; i++) bits.push(0);
+
+    // Pad to byte boundary
+    while (bits.length % 8 !== 0) bits.push(0);
+
+    // Pad codewords
+    const pads = [0xEC, 0x11];
+    let padIdx = 0;
+    while (bits.length < totalBits) {
+      const p = pads[padIdx % 2];
+      for (let i = 7; i >= 0; i--) bits.push((p >> i) & 1);
+      padIdx++;
+    }
+
+    // Generate ECC
+    const dataCodewords = [];
+    for (let i = 0; i < bits.length; i += 8) {
+      let byte = 0;
+      for (let j = 0; j < 8; j++) byte = (byte << 1) | (bits[i + j] || 0);
+      dataCodewords.push(byte);
+    }
+
+    const eccCount = [0, 7, 10, 15, 20, 26, 18][version];
+    const ecc = generateECC(dataCodewords, eccCount);
+
+    // Combine data + ecc as bits
+    const allBits = [];
+    for (const b of dataCodewords) for (let i = 7; i >= 0; i--) allBits.push((b >> i) & 1);
+    for (const b of ecc) for (let i = 7; i >= 0; i--) allBits.push((b >> i) & 1);
+
+    return allBits;
+  }
+
+  function generateECC(data, eccCount) {
+    const gf256 = new Array(256);
+    const gfLog = new Array(256);
+    let val = 1;
+    for (let i = 0; i < 255; i++) {
+      gf256[i] = val;
+      gfLog[val] = i;
+      val <<= 1;
+      if (val >= 256) val ^= 0x11d;
+    }
+    gf256[255] = gf256[0];
+
+    // Generator polynomial
+    let gen = [1];
+    for (let i = 0; i < eccCount; i++) {
+      const next = new Array(gen.length + 1).fill(0);
+      for (let j = 0; j < gen.length; j++) {
+        next[j] ^= gen[j];
+        next[j + 1] ^= gfMul(gen[j], gf256[i], gf256, gfLog);
+      }
+      gen = next;
+    }
+
+    // Division
+    const msg = [...data, ...new Array(eccCount).fill(0)];
+    for (let i = 0; i < data.length; i++) {
+      const coef = msg[i];
+      if (coef !== 0) {
+        for (let j = 0; j < gen.length; j++) {
+          msg[i + j] ^= gfMul(gen[j], coef, gf256, gfLog);
+        }
+      }
+    }
+
+    return msg.slice(data.length);
+  }
+
+  function gfMul(a, b, exp, log) {
+    if (a === 0 || b === 0) return 0;
+    return exp[(log[a] + log[b]) % 255];
+  }
+
+  function placeData(modules, reserved, bits, size) {
+    let bitIdx = 0;
+    let upward = true;
+
+    for (let right = size - 1; right >= 1; right -= 2) {
+      if (right === 6) right = 5; // skip timing column
+      const cols = [right, right - 1];
+
+      const rows = upward ?
+        Array.from({length: size}, (_, i) => size - 1 - i) :
+        Array.from({length: size}, (_, i) => i);
+
+      for (const row of rows) {
+        for (const col of cols) {
+          if (col < 0 || col >= size) continue;
+          if (reserved[row][col]) continue;
+          modules[row][col] = bitIdx < bits.length ? !!bits[bitIdx] : false;
+          bitIdx++;
+        }
+      }
+      upward = !upward;
+    }
+  }
+
+  function placeFormat(modules, size, mask, ecl) {
+    // Pre-computed format bits for ECL-L(01), masks 0-7
+    const formatBits = [
+      0x77C4, 0x72F3, 0x7DAA, 0x789D, 0x662F, 0x6318, 0x6C41, 0x6976
+    ];
+    const bits = formatBits[mask] || formatBits[0];
+
+    for (let i = 0; i < 15; i++) {
+      const bit = !!((bits >> (14 - i)) & 1);
+      // Horizontal
+      if (i < 8) {
+        const c = i < 6 ? i : (i === 6 ? 7 : 8);
+        modules[8][c] = bit;
+      } else {
+        modules[8][size - 15 + i] = bit;
+      }
+      // Vertical
+      if (i < 8) {
+        modules[size - 1 - i][8] = bit;
+      } else {
+        const r = i === 8 ? 7 : (14 - i);
+        modules[r][8] = bit;
+      }
+    }
+  }
+
+  return { generate };
+})();
+
+// Preset URLs
+const LOCAL_IP = '172.20.1.25';
+const presets = {
+  expo:    `exp://${LOCAL_IP}:8081`,
+  expo2:   `exp://${LOCAL_IP}:8082`,
+  web:     `http://${LOCAL_IP}:8081`,
+  backend: `http://${LOCAL_IP}:3000/health`,
+};
+
+let activeBtn = null;
+
+function setUrl(preset) {
+  let url;
+  if (preset === 'custom') {
+    url = document.getElementById('customUrl').value.trim();
+    if (!url) return;
+    if (activeBtn) activeBtn.classList.remove('active');
+    activeBtn = null;
+  } else {
+    url = presets[preset];
+    if (activeBtn) activeBtn.classList.remove('active');
+    activeBtn = document.getElementById('btn-' + preset);
+    if (activeBtn) activeBtn.classList.add('active');
+  }
+
+  document.getElementById('urlDisplay').textContent = url;
+
+  const canvas = document.getElementById('qr');
+  QR.generate(url, canvas, 280);
+}
+
+// Default to Expo on 8081
+setUrl('expo');
+</script>
+</body>
+</html>

@@ -15,15 +15,21 @@ import {
   StyleSheet,
   ActivityIndicator,
   Alert,
-  Platform
+  Platform,
+  Modal,
+  Keyboard,
+  KeyboardAvoidingView
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useLocalSearchParams, router, usePathname } from 'expo-router';
+import { Calendar } from 'react-native-calendars';
 import { parseItineraryWithAI, getTokenUsageStats } from '../../../services/itineraryParser';
-import { geocodeAttraction } from '../../../services/geocodingService';
+import { geocodeAttraction, clearCacheEntry } from '../../../services/geocodingService';
 import { storageService } from '../../../services/storageService';
 import { getRestaurantRecommendations } from '../../../services/hybridRecommendationEngine';
-import { generateRoutePath } from '../../../utils/routePathGenerator';
+import { generateRoutePath, calculateDistance } from '../../../utils/routePathGenerator';
+import { calculateSequentialTimes, validateTimeFormat } from '../../../utils/timeCalculator';
+import { insertMealBreaks } from '../../../utils/mealBreakInserter';
 import { DailyItinerary, ItineraryAttraction } from '../../../types';
 
 export default function ItineraryInputScreen() {
@@ -35,23 +41,65 @@ export default function ItineraryInputScreen() {
   console.log('[ItineraryInput] Extracted cityId:', cityId);
 
   const [date, setDate] = useState(new Date().toISOString().split('T')[0]);
+  const [showCalendar, setShowCalendar] = useState(false);
   const [itineraryText, setItineraryText] = useState('');
   const [parsedAttractions, setParsedAttractions] = useState<ItineraryAttraction[]>([]);
+  const [hotelLocation, setHotelLocation] = useState<DailyItinerary['hotelLocation']>();
   const [isParsing, setIsParsing] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [tokenWarning, setTokenWarning] = useState<string | undefined>();
   const [tokenStats, setTokenStats] = useState<any>(null);
+  const [startTime, setStartTime] = useState('09:00'); // Default 9 AM start time
 
   // Venice AI generation state
   const [isGeneratingVeniceAI, setIsGeneratingVeniceAI] = useState(false);
   const [veniceGenerationProgress, setVeniceGenerationProgress] = useState<string>('');
   const [veniceGenerationCost, setVeniceGenerationCost] = useState<number>(0);
 
-  // Load existing itinerary on mount
+  // Load existing itinerary on mount (only once, not on every navigation)
+  const [hasLoadedInitial, setHasLoadedInitial] = useState(false);
+
+  // TODO: Remove after fix confirmed — clear bad geocoding cache for all Atlantis variants
   useEffect(() => {
-    loadItinerary();
-  }, [date, cityId]);
+    (async () => {
+      // Clear all possible cached keys for the wrong Atlantis geocoding
+      const variants = [
+        'atlantis',
+        'hotel atlantis',
+        'hotel atlantis saint-germain-des-prés',
+        'hotel atlantis saint-germain',
+        'hôtel atlantis saint-germain-des-prés',
+      ];
+      let anyCleared = false;
+      for (const variant of variants) {
+        const cleared = await clearCacheEntry('paris', variant);
+        if (cleared) {
+          console.log(`[ItineraryInput] Cleared bad cache: paris:${variant}`);
+          anyCleared = true;
+        }
+      }
+      if (anyCleared) {
+        // Also clear the saved itinerary so hotel gets re-geocoded on next parse
+        await storageService.removeItem(`@culture_guide:itinerary:paris:2026-04-06`);
+        console.log('[ItineraryInput] Cleared saved paris itinerary for re-parse');
+      }
+    })();
+  }, []);
+
+  useEffect(() => {
+    if (!hasLoadedInitial) {
+      loadItinerary();
+      setHasLoadedInitial(true);
+    }
+  }, []);
+
+  // Reload only when date changes (user selects different date)
+  useEffect(() => {
+    if (hasLoadedInitial) {
+      loadItinerary();
+    }
+  }, [date]);
 
   async function loadItinerary() {
     try {
@@ -59,23 +107,33 @@ export default function ItineraryInputScreen() {
       const existing = await storageService.getItinerary(date, cityId);
 
       if (existing && existing.attractions.length > 0) {
-        // Reconstruct text from existing attractions
-        const text = existing.attractions
-          .map(attr => {
-            if (attr.isPlaceholder) {
-              return attr.notes || attr.name;
-            }
-            return `${attr.estimatedTime} - ${attr.name}${
-              attr.estimatedDuration ? ` (${Math.round(attr.estimatedDuration / 60)} hours)` : ''
-            }`;
-          })
-          .join('\n');
+        // Load the original user input text if available
+        // This prevents duplication and preserves the user's original format
+        const savedText = await storageService.getItem(`@culture_guide:itinerary_text:${cityId}:${date}`);
 
-        setItineraryText(text);
+        if (savedText) {
+          // Use the original saved text
+          setItineraryText(savedText);
+        } else {
+          // Fallback: Reconstruct text from existing attractions (for old data)
+          const text = existing.attractions
+            .map(attr => {
+              if (attr.isPlaceholder) {
+                return attr.notes || attr.name;
+              }
+              return `${attr.estimatedTime} - ${attr.name}${
+                attr.estimatedDuration ? ` (${Math.round(attr.estimatedDuration / 60)} hours)` : ''
+              }`;
+            })
+            .join('\n');
+          setItineraryText(text);
+        }
+
         setParsedAttractions(existing.attractions);
+        setHotelLocation(existing.hotelLocation);
       } else {
         // Set placeholder text for new itinerary
-        setItineraryText(getPlaceholderText());
+        setItineraryText('');
       }
 
       // Load token stats
@@ -98,34 +156,36 @@ export default function ItineraryInputScreen() {
 Evening - Eiffel Tower`;
   }
 
-  // Debounced parsing
-  useEffect(() => {
-    if (!itineraryText.trim() || itineraryText === getPlaceholderText()) {
-      setParsedAttractions([]);
-      return;
-    }
-
-    const timer = setTimeout(() => {
-      handleParse();
-    }, 2000); // Parse 2 seconds after user stops typing
-
-    return () => clearTimeout(timer);
-  }, [itineraryText]);
+  // Auto-parsing disabled - user clicks "Parse with AI" button manually
 
   async function handleParse() {
     if (!itineraryText.trim() || itineraryText === getPlaceholderText()) {
       return;
     }
 
+    // Validate start time before parsing
+    if (!validateTimeFormat(startTime)) {
+      Alert.alert(
+        'Invalid Time Format',
+        'Please enter time in HH:MM format (e.g., 09:00)'
+      );
+      return;
+    }
+
     console.log('[ItineraryInput] Starting parse...');
+    console.log('[ItineraryInput] Start time:', startTime);
     setIsParsing(true);
 
     try {
-      // Parse with AI
+      // Step 1: Parse with AI (extracts names, durations, placeholders)
       const result = await parseItineraryWithAI(itineraryText, cityId);
-      console.log('[ItineraryInput] Parsed attractions:', result.attractions);
+      console.log('[ItineraryInput] AI parsing complete:', result.attractions.length, 'attractions');
 
-      // Geocode attractions
+      // Extract hotel location if provided
+      let extractedHotelLocation = result.hotelLocation;
+
+      // Step 2: Geocode all attractions to get coordinates
+      console.log('[ItineraryInput] Geocoding attractions...');
       const attractionsWithCoords: ItineraryAttraction[] = [];
       for (const attr of result.attractions) {
         if (attr.isPlaceholder) {
@@ -141,20 +201,53 @@ Evening - Eiffel Tower`;
         }
 
         const coords = await geocodeAttraction(attr.name, cityId);
+        console.log(`[ItineraryInput] ${coords ? '✓' : '⚠'} Geocoded: ${attr.name}`);
         attractionsWithCoords.push({
           ...attr,
           coordinates: coords || undefined
         });
       }
 
-      setParsedAttractions(attractionsWithCoords);
+      // Step 2.5: If no hotel was extracted but we have attractions, infer from first attraction
+      if (!extractedHotelLocation && attractionsWithCoords.length > 0) {
+        const firstAttraction = attractionsWithCoords[0];
+        if (firstAttraction.coordinates) {
+          extractedHotelLocation = {
+            name: `Near ${firstAttraction.name}`,
+            coordinates: firstAttraction.coordinates,
+            source: 'inferred_from_first_attraction'
+          };
+          console.log('[ItineraryInput] Inferred hotel from first attraction:', firstAttraction.name);
+        }
+      }
+
+      // Step 3: Calculate sequential times based on distance and start time
+      console.log('[ItineraryInput] Calculating times...');
+      const timedAttractions = calculateSequentialTimes(attractionsWithCoords, startTime);
+
+      console.log('[ItineraryInput] Time calculation complete');
+      console.log('[ItineraryInput] First attraction:', timedAttractions[0]?.estimatedTime);
+      console.log('[ItineraryInput] Last attraction:', timedAttractions[timedAttractions.length - 1]?.estimatedTime);
+
+      // Step 3.5: Insert meal break placeholders at appropriate time slots
+      const withMealBreaks = insertMealBreaks(timedAttractions);
+      console.log('[ItineraryInput] Meal breaks inserted:', withMealBreaks.length - timedAttractions.length, 'added');
+
+      // Step 4: Update state with calculated itinerary
+      setParsedAttractions(withMealBreaks);
+      setHotelLocation(extractedHotelLocation);
       setTokenWarning(result.warning);
 
       // Update token stats
       const stats = await getTokenUsageStats();
       setTokenStats(stats);
 
-      console.log('[ItineraryInput] Parse complete:', attractionsWithCoords.length, 'attractions');
+      console.log('[ItineraryInput] Parse complete:', timedAttractions.length, 'attractions');
+
+      Alert.alert(
+        'Success',
+        `Parsed ${timedAttractions.length} attractions with calculated times!`
+      );
     } catch (error: any) {
       console.error('[ItineraryInput] Parse error:', error);
       Alert.alert(
@@ -177,7 +270,7 @@ Evening - Eiffel Tower`;
     try {
       // Step 1: Generate route (without current location for planning mode)
       setVeniceGenerationProgress('Generating route...');
-      const routePath = generateRoutePath(itinerary.attractions);
+      const routePath = await generateRoutePath(itinerary.attractions);
       console.log('[VeniceAI] Route generated:', routePath.points.length, 'points');
 
       // Step 2: Generate AI recommendations for all meals
@@ -271,11 +364,21 @@ Evening - Eiffel Tower`;
         date,
         cityId,
         attractions: parsedAttractions,
+        hotelLocation,
         createdAt: Date.now(),
         updatedAt: Date.now()
       };
 
+      // Save the itinerary data
       await storageService.saveItinerary(itinerary);
+
+      // Save the original user input text separately
+      // This preserves the user's original format and prevents duplication on reload
+      await storageService.setItem(
+        `@culture_guide:itinerary_text:${cityId}:${date}`,
+        itineraryText
+      );
+
       console.log('[ItineraryInput] Saved successfully');
 
       // Detect Venice and trigger real-time AI generation
@@ -286,20 +389,10 @@ Evening - Eiffel Tower`;
         return;
       }
 
-      // For non-Venice cities, show normal success message
-      Alert.alert(
-        'Success',
-        'Itinerary saved! View restaurant recommendations now?',
-        [
-          { text: 'Later', style: 'cancel' },
-          {
-            text: 'View Recommendations',
-            onPress: () => {
-              router.push(`/cities/${cityId}/restaurants`);
-            }
-          }
-        ]
-      );
+      // For non-Venice cities, automatically navigate to restaurant page
+      console.log('[ItineraryInput] Navigating to restaurant recommendations...');
+      router.push(`/cities/${cityId}/restaurants`);
+
     } catch (error) {
       console.error('[ItineraryInput] Save error:', error);
       Alert.alert('Error', 'Failed to save itinerary. Please try again.');
@@ -321,7 +414,10 @@ Evening - Eiffel Tower`;
             setItineraryText('');
             setParsedAttractions([]);
             try {
+              // Delete the itinerary data
               await storageService.deleteItinerary(`${cityId}-${date}`);
+              // Delete the saved original text
+              await storageService.removeItem(`@culture_guide:itinerary_text:${cityId}:${date}`);
             } catch (error) {
               console.error('Failed to delete itinerary:', error);
             }
@@ -391,7 +487,16 @@ Evening - Eiffel Tower`;
 
   return (
     <SafeAreaView style={styles.container}>
-      <ScrollView style={styles.scrollView} keyboardShouldPersistTaps="handled">
+      <KeyboardAvoidingView
+        style={styles.container}
+        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+        keyboardVerticalOffset={Platform.OS === 'ios' ? 90 : 0}
+      >
+        <ScrollView
+          style={styles.scrollView}
+          onScrollBeginDrag={() => Keyboard.dismiss()}
+          keyboardShouldPersistTaps="handled"
+        >
         <View style={styles.header}>
           <Text style={styles.title}>📅 Daily Itinerary</Text>
           <Text style={styles.subtitle}>
@@ -411,6 +516,7 @@ Evening - Eiffel Tower`;
                 date === new Date().toISOString().split('T')[0] && styles.dateButtonActive
               ]}
               onPress={() => setDate(new Date().toISOString().split('T')[0])}
+              activeOpacity={0.7}
             >
               <Text style={[
                 styles.dateButtonText,
@@ -426,6 +532,7 @@ Evening - Eiffel Tower`;
                 date === new Date(Date.now() + 86400000).toISOString().split('T')[0] && styles.dateButtonActive
               ]}
               onPress={() => setDate(new Date(Date.now() + 86400000).toISOString().split('T')[0])}
+              activeOpacity={0.7}
             >
               <Text style={[
                 styles.dateButtonText,
@@ -441,6 +548,7 @@ Evening - Eiffel Tower`;
                 date === new Date(Date.now() + 172800000).toISOString().split('T')[0] && styles.dateButtonActive
               ]}
               onPress={() => setDate(new Date(Date.now() + 172800000).toISOString().split('T')[0])}
+              activeOpacity={0.7}
             >
               <Text style={[
                 styles.dateButtonText,
@@ -451,9 +559,31 @@ Evening - Eiffel Tower`;
             </TouchableOpacity>
           </View>
 
-          {/* Custom date input */}
+          {/* Calendar picker button */}
+          <TouchableOpacity
+            style={styles.calendarButton}
+            onPress={() => setShowCalendar(true)}
+            activeOpacity={0.7}
+          >
+            <Text style={styles.calendarButtonText}>
+              📅 {(() => {
+                // Parse date without timezone conversion
+                const [year, month, day] = date.split('-').map(Number);
+                const localDate = new Date(year, month - 1, day);
+                return localDate.toLocaleDateString('en-US', {
+                  weekday: 'short',
+                  month: 'short',
+                  day: 'numeric',
+                  year: 'numeric'
+                });
+              })()}
+            </Text>
+            <Text style={styles.calendarButtonIcon}>▼</Text>
+          </TouchableOpacity>
+
+          {/* Custom date input (hidden, kept for compatibility) */}
           <TextInput
-            style={styles.dateInput}
+            style={[styles.dateInput, { display: 'none' }]}
             value={date}
             onChangeText={setDate}
             placeholder="YYYY-MM-DD"
@@ -478,6 +608,41 @@ Evening - Eiffel Tower`;
           <Text style={styles.hint}>
             💡 Tip: Use any format - AI will understand it! Include times and durations for best results.
           </Text>
+
+          {/* Start time input */}
+          <View style={styles.timeInputContainer}>
+            <Text style={styles.timeInputLabel}>⏰ Start Time:</Text>
+            <TextInput
+              style={styles.timeInput}
+              value={startTime}
+              onChangeText={setStartTime}
+              placeholder="09:00"
+              placeholderTextColor="#999"
+              keyboardType="numbers-and-punctuation"
+            />
+            <Text style={styles.timeInputHint}>
+              When do you start your day? (Format: HH:MM, e.g., 09:00)
+            </Text>
+          </View>
+
+          {/* Parse button */}
+          <TouchableOpacity
+            style={[styles.parseButton, isParsing && styles.parseButtonDisabled]}
+            onPress={handleParse}
+            disabled={isParsing || !itineraryText.trim() || itineraryText === getPlaceholderText()}
+            activeOpacity={0.7}
+          >
+            {isParsing ? (
+              <>
+                <ActivityIndicator size="small" color="#fff" style={{ marginRight: 8 }} />
+                <Text style={styles.parseButtonText}>Parsing...</Text>
+              </>
+            ) : (
+              <>
+                <Text style={styles.parseButtonText}>🤖 Parse with AI</Text>
+              </>
+            )}
+          </TouchableOpacity>
         </View>
 
         {/* Parsing indicator */}
@@ -506,49 +671,98 @@ Evening - Eiffel Tower`;
           </View>
         )}
 
+        {/* Hotel location preview */}
+        {hotelLocation && (
+          <View style={styles.section}>
+            <Text style={styles.sectionTitle}>🏨 Hotel Location</Text>
+            <View style={styles.hotelCard}>
+              <Text style={styles.hotelName}>{hotelLocation.name}</Text>
+              <Text style={styles.hotelSource}>
+                {hotelLocation.source === 'user_provided'
+                  ? '✓ Extracted from your itinerary'
+                  : 'ℹ️ Inferred from first attraction'}
+              </Text>
+              {!hotelLocation.coordinates && (
+                <Text style={styles.warningText}>⚠️ Location not found</Text>
+              )}
+            </View>
+          </View>
+        )}
+
         {/* Parsed attractions preview */}
         {parsedAttractions.length > 0 && (
           <View style={styles.section}>
             <Text style={styles.sectionTitle}>Parsed Attractions ({parsedAttractions.length})</Text>
 
             {parsedAttractions.map((attr, idx) => (
-              <View
-                key={attr.id}
-                style={[
-                  styles.attractionCard,
-                  attr.isPlaceholder && styles.placeholderCard
-                ]}
-              >
-                <View style={styles.attractionHeader}>
-                  <Text style={styles.attractionName}>
-                    {idx + 1}. {attr.name}
-                  </Text>
-                  {attr.coordinates && (
-                    <Text style={styles.coordsBadge}>📍</Text>
+              <React.Fragment key={attr.id}>
+                {/* Attraction Card */}
+                <View
+                  style={[
+                    styles.attractionCard,
+                    attr.isPlaceholder && styles.placeholderCard
+                  ]}
+                >
+                  <View style={styles.attractionHeader}>
+                    <Text style={styles.attractionName}>
+                      {idx + 1}. {attr.isPlaceholder ? `🍽️ ${attr.name}` : attr.name}
+                    </Text>
+                    {attr.coordinates && (
+                      <Text style={styles.coordsBadge}>📍</Text>
+                    )}
+                  </View>
+
+                  {!attr.isPlaceholder && (
+                    <View style={styles.attractionDetails}>
+                      {attr.estimatedTime && (
+                        <Text style={styles.detailText}>
+                          ⏰ Arrive: {attr.estimatedTime}
+                        </Text>
+                      )}
+                      {attr.estimatedDuration > 0 && (
+                        <Text style={styles.detailText}>
+                          ⌚ Duration: {Math.floor(attr.estimatedDuration / 60)}h {attr.estimatedDuration % 60}m
+                        </Text>
+                      )}
+                    </View>
+                  )}
+
+                  {attr.isPlaceholder && (
+                    <View style={styles.attractionDetails}>
+                      {attr.estimatedTime ? (
+                        <Text style={styles.detailText}>
+                          {'\u23F0'} {attr.estimatedTime} {'\u00B7'} ~{attr.estimatedDuration} min
+                        </Text>
+                      ) : (
+                        <Text style={styles.placeholderText}>Suggested meal break</Text>
+                      )}
+                    </View>
+                  )}
+
+                  {!attr.coordinates && !attr.isPlaceholder && (
+                    <Text style={styles.warningText}>⚠️ Location not found</Text>
                   )}
                 </View>
 
-                {!attr.isPlaceholder && (
-                  <View style={styles.attractionDetails}>
-                    {attr.estimatedTime && (
-                      <Text style={styles.detailText}>⏰ {attr.estimatedTime}</Text>
-                    )}
-                    {attr.estimatedDuration > 0 && (
-                      <Text style={styles.detailText}>
-                        ⌚ {Math.round(attr.estimatedDuration / 60)}h {attr.estimatedDuration % 60}m
+                {/* Travel Time Indicator (between attractions) */}
+                {idx < parsedAttractions.length - 1 &&
+                 attr.coordinates &&
+                 parsedAttractions[idx + 1].coordinates && (() => {
+                  const dist = calculateDistance(attr.coordinates!, parsedAttractions[idx + 1].coordinates!);
+                  const walkMin = Math.ceil(dist / 83); // 83m/min ≈ 5km/h
+                  const useTransit = walkMin > 15;
+                  const transitMin = useTransit ? Math.ceil(20 + (dist / 1000) * 5) : 0;
+                  const travelMin = useTransit ? transitMin : walkMin;
+                  const distLabel = dist < 1000 ? `${Math.round(dist)}m` : `${(dist / 1000).toFixed(1)}km`;
+                  return (
+                    <View style={styles.travelIndicator}>
+                      <Text style={styles.travelText}>
+                        {useTransit ? '🚇' : '🚶'} {distLabel} · ~{travelMin} min {useTransit ? 'transit' : 'walk'}
                       </Text>
-                    )}
-                  </View>
-                )}
-
-                {attr.isPlaceholder && (
-                  <Text style={styles.placeholderText}>(Placeholder - used for meal timing)</Text>
-                )}
-
-                {!attr.coordinates && !attr.isPlaceholder && (
-                  <Text style={styles.warningText}>⚠️ Location not found</Text>
-                )}
-              </View>
+                    </View>
+                  );
+                })()}
+              </React.Fragment>
             ))}
           </View>
         )}
@@ -588,6 +802,54 @@ Evening - Eiffel Tower`;
           </Text>
         </View>
       </ScrollView>
+      </KeyboardAvoidingView>
+
+      {/* Calendar Modal */}
+      <Modal
+        visible={showCalendar}
+        transparent={true}
+        animationType="fade"
+        onRequestClose={() => setShowCalendar(false)}
+      >
+        <View style={styles.modalOverlay}>
+          <View style={styles.calendarModal}>
+            <View style={styles.modalHeader}>
+              <Text style={styles.modalTitle}>Select Date</Text>
+              <TouchableOpacity onPress={() => setShowCalendar(false)}>
+                <Text style={styles.modalClose}>✕</Text>
+              </TouchableOpacity>
+            </View>
+
+            <Calendar
+              current={date}
+              onDayPress={(day) => {
+                setDate(day.dateString);
+                setShowCalendar(false);
+              }}
+              markedDates={{
+                [date]: { selected: true, selectedColor: '#007AFF' }
+              }}
+              theme={{
+                todayTextColor: '#007AFF',
+                selectedDayBackgroundColor: '#007AFF',
+                selectedDayTextColor: '#ffffff',
+                arrowColor: '#007AFF',
+                monthTextColor: '#333',
+                textDayFontSize: 16,
+                textMonthFontSize: 18,
+                textDayHeaderFontSize: 14,
+              }}
+            />
+
+            <TouchableOpacity
+              style={styles.modalCloseButton}
+              onPress={() => setShowCalendar(false)}
+            >
+              <Text style={styles.modalCloseButtonText}>Close</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      </Modal>
     </SafeAreaView>
   );
 }
@@ -648,9 +910,9 @@ const styles = StyleSheet.create({
   dateButton: {
     flex: 1,
     backgroundColor: '#f0f0f0',
-    paddingVertical: 12,
-    paddingHorizontal: 16,
-    borderRadius: 8,
+    paddingVertical: 16,
+    paddingHorizontal: 20,
+    borderRadius: 10,
     alignItems: 'center',
     borderWidth: 1,
     borderColor: '#ddd',
@@ -660,7 +922,7 @@ const styles = StyleSheet.create({
     borderColor: '#007AFF',
   },
   dateButtonText: {
-    fontSize: 14,
+    fontSize: 15,
     fontWeight: '600' as any,
     color: '#333',
   },
@@ -690,6 +952,36 @@ const styles = StyleSheet.create({
     color: '#999',
     marginTop: 6,
     fontStyle: 'italic'
+  },
+  timeInputContainer: {
+    marginTop: 16,
+    marginBottom: 16,
+    padding: 12,
+    backgroundColor: '#f9f9f9',
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: '#e0e0e0',
+  },
+  timeInputLabel: {
+    fontSize: 15,
+    fontWeight: '600' as any,
+    color: '#333',
+    marginBottom: 8,
+  },
+  timeInput: {
+    backgroundColor: '#fff',
+    padding: 12,
+    borderRadius: 8,
+    fontSize: 16,
+    borderWidth: 1,
+    borderColor: '#ddd',
+    fontFamily: Platform.OS === 'ios' ? 'Courier' : 'monospace',
+  },
+  timeInputHint: {
+    fontSize: 12,
+    color: '#666',
+    marginTop: 6,
+    fontStyle: 'italic',
   },
   parsingBox: {
     flexDirection: 'row',
@@ -772,6 +1064,18 @@ const styles = StyleSheet.create({
     fontSize: 13,
     color: '#999',
     fontStyle: 'italic'
+  },
+  travelIndicator: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 8,
+    marginVertical: 4,
+  },
+  travelText: {
+    fontSize: 12,
+    color: '#666',
+    fontStyle: 'italic',
   },
   buttonRow: {
     flexDirection: 'row',
@@ -887,5 +1191,107 @@ const styles = StyleSheet.create({
     color: '#fff',
     fontSize: 16,
     fontWeight: '600'
-  }
+  },
+
+  // Calendar date picker styles
+  calendarButton: {
+    backgroundColor: '#fff',
+    borderRadius: 10,
+    padding: 16,
+    borderWidth: 1,
+    borderColor: '#ddd',
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginTop: 10,
+  },
+  calendarButtonText: {
+    fontSize: 16,
+    fontWeight: '600',
+    color: '#333',
+  },
+  calendarButtonIcon: {
+    fontSize: 12,
+    color: '#666',
+  },
+
+  // Parse button styles
+  parseButton: {
+    backgroundColor: '#007AFF',
+    borderRadius: 10,
+    padding: 16,
+    flexDirection: 'row',
+    justifyContent: 'center',
+    alignItems: 'center',
+    marginTop: 16,
+    shadowColor: '#007AFF',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.3,
+    shadowRadius: 4,
+    elevation: 3,
+  },
+  parseButtonDisabled: {
+    backgroundColor: '#ccc',
+    shadowOpacity: 0,
+    elevation: 0,
+  },
+  parseButtonText: {
+    fontSize: 16,
+    fontWeight: '700',
+    color: '#fff',
+  },
+
+  calendarModal: {
+    backgroundColor: '#fff',
+    borderRadius: 16,
+    padding: 20,
+    width: '90%',
+    maxWidth: 400,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.3,
+    shadowRadius: 8,
+    elevation: 8,
+  },
+  modalHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 20,
+  },
+  modalClose: {
+    fontSize: 24,
+    color: '#666',
+    padding: 4,
+  },
+  modalCloseButton: {
+    backgroundColor: '#007AFF',
+    borderRadius: 8,
+    padding: 14,
+    alignItems: 'center',
+    marginTop: 20,
+  },
+  modalCloseButtonText: {
+    color: '#fff',
+    fontSize: 16,
+    fontWeight: '600',
+  },
+  hotelCard: {
+    backgroundColor: 'rgba(255, 255, 255, 0.05)',
+    padding: 12,
+    borderRadius: 8,
+    borderLeftWidth: 3,
+    borderLeftColor: '#4CAF50',
+  },
+  hotelName: {
+    color: '#fff',
+    fontSize: 16,
+    fontWeight: '600',
+    marginBottom: 4,
+  },
+  hotelSource: {
+    color: '#b0b0b0',
+    fontSize: 12,
+    fontStyle: 'italic',
+  },
 });

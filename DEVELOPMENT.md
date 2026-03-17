@@ -279,23 +279,16 @@ Tier 3: AI Generation ($0.20-0.40, 20-40 seconds)
 
 ## Testing
 
-### Test Venice AI Generation
+### Test Venice Manual Curation
 
-Venice manual data is disabled to force AI generation:
+Venice now has 15 curated restaurants (Tier 1 manual data). To test AI generation instead, you would need a city without manual data or one with fewer than 10 restaurants.
 
-```typescript
-// data/restaurants/venice.ts
-export function getVeniceRestaurants(): EnhancedRestaurant[] {
-  return []; // Forces Tier 3 AI generation
-}
-```
-
-**Test flow:**
+**Test flow (manual curation):**
 1. Create Venice itinerary in app
 2. Navigate to restaurants
-3. Wait 20-40 seconds for AI generation
-4. Verify all 3 meals load with unique restaurants
-5. Check logs for "AI generation" messages
+3. Verify restaurants load instantly (manual Tier 1, no AI needed)
+4. Check logs for "Using manual curation" messages
+5. Verify all 3 meals load with unique restaurants
 
 ### Test Cache System
 
@@ -353,9 +346,9 @@ await AsyncStorage.multiRemove(cacheKeys);
 
 **Recommendation Engine:**
 - `services/hybridRecommendationEngine.ts` - Main orchestrator (3-tier system)
-- `services/aiReviewAnalyzer.ts` - OpenAI GPT-4o-mini integration
+- `services/aiReviewAnalyzer.ts` - OpenAI gpt-3.5-turbo via backend proxy
 - `services/restaurantApiService.ts` - Google Places API wrapper
-- `utils/recommendationRanker.ts` - Composite scoring (0-100)
+- `utils/recommendationRanker.ts` - Composite scoring (0-110)
 - `utils/touristTrapDetector.ts` - Authenticity analysis
 
 **UI Components:**
@@ -366,7 +359,7 @@ await AsyncStorage.multiRemove(cacheKeys);
 **Data:**
 - `data/restaurants/paris.ts` - 43 Paris establishments
 - `data/restaurants/rome.ts` - 40 Rome establishments
-- `data/restaurants/venice.ts` - Empty (forces AI testing)
+- `data/restaurants/venice.ts` - 15 curated Venice restaurants with weeklyHours
 
 **Scripts:**
 - `start_expo.sh` - Auto IP detection and server start

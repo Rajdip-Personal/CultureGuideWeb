@@ -1,11 +1,8 @@
-import OpenAI from 'openai';
 import { storageService } from './storageService';
-import { ItineraryAttraction, TokenUsage } from '../types';
+import { ItineraryAttraction, TokenUsage, DailyItinerary } from '../types';
+import { geocodeAttraction } from './geocodingService';
 
-const openai = new OpenAI({
-  apiKey: process.env.EXPO_PUBLIC_OPENAI_API_KEY,
-  dangerouslyAllowBrowser: true // NOTE: For testing only! In production, API calls should go through a backend
-});
+import { BACKEND_URL, API_KEY } from '../config/backend';
 
 // Token tracking constants
 const TOKEN_LIMIT_PER_TRIP = 2_000_000; // 2M tokens
@@ -16,6 +13,7 @@ export async function parseItineraryWithAI(
   cityId: string
 ): Promise<{
   attractions: ItineraryAttraction[];
+  hotelLocation?: DailyItinerary['hotelLocation'];
   tokenUsage: TokenUsage;
   warning?: string;
 }> {
@@ -30,64 +28,62 @@ export async function parseItineraryWithAI(
     throw new Error('Token limit exceeded (2M tokens). Please wait for next trip or upgrade.');
   }
 
-  // 2. Call OpenAI API
-  console.log('[itineraryParser] Calling OpenAI API...');
+  // 2. Call Backend API (which proxies to OpenAI)
+  console.log('[itineraryParser] Calling Backend API...');
 
-  let response;
   let usage;
   let parsedText;
 
   try {
-    response = await openai.chat.completions.create({
-      model: 'gpt-4o-mini',
-      messages: [
-        {
-          role: 'system',
-          content: `You are a travel itinerary parser. Parse user's free-form itinerary text into structured JSON.
+    // Create AbortController with 60 second timeout for OpenAI API calls
+    const controller = new AbortController();
+    const startTime = Date.now();
+    const timeoutId = setTimeout(() => {
+      const elapsed = Date.now() - startTime;
+      console.error(`[itineraryParser] TIMEOUT after ${elapsed}ms (60 second limit)`);
+      controller.abort();
+    }, 60000);
 
-Rules:
-- Extract attraction names, timing, and duration
-- Convert "Morning" → "9:00 AM", "Afternoon" → "2:00 PM", "Evening" → "6:00 PM"
-- Duration in minutes (2 hours = 120, "couple hours" = 120)
-- Keep "lunch break", "coffee break" as placeholders (set isPlaceholder: true)
-- Normalize attraction names: "louvre" → "Louvre Museum", "notre dame" → "Notre-Dame Cathedral"
-- Suggest realistic durations based on attraction type if not specified
-- Only extract actual activities (skip travel time mentions unless explicit "walk to X")
-
-Output JSON array:
-[
-  {
-    "name": "Louvre Museum",
-    "estimatedTime": "9:00 AM",
-    "estimatedDuration": 180,
-    "isPlaceholder": false,
-    "notes": "original user text"
-  }
-]`
-        },
-        {
-          role: 'user',
-          content: `City: ${cityId}\n\nItinerary:\n${text}`
-        }
-      ],
-      temperature: 0.3,
-      max_tokens: 1000
+    console.log('[itineraryParser] BACKEND_URL =', BACKEND_URL);
+    console.log('[itineraryParser] Sending request to backend...');
+    const response = await fetch(`${BACKEND_URL}/api/ai/parse-itinerary`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-API-Key': API_KEY,
+      },
+      body: JSON.stringify({
+        itineraryText: text,
+        cityName: cityId,
+      }),
+      signal: controller.signal,
     });
 
-    console.log('[itineraryParser] OpenAI API call successful');
-    console.log('[itineraryParser] Response received:', response);
+    clearTimeout(timeoutId);
+    const elapsed = Date.now() - startTime;
+    console.log(`[itineraryParser] Response received in ${elapsed}ms`);
 
-    usage = response.usage!;
-    parsedText = response.choices[0].message.content!;
+    if (!response.ok) {
+      throw new Error(`Backend API error: ${response.statusText}`);
+    }
+
+    const data = await response.json();
+
+    console.log('[itineraryParser] Backend API call successful');
+    console.log('[itineraryParser] Response received:', data);
+
+    // Backend returns the parsed content and usage
+    parsedText = data.parsed;
+    usage = data.usage || { prompt_tokens: 0, completion_tokens: 0 };
 
     console.log('[itineraryParser] Token usage:', usage);
     console.log('[itineraryParser] Parsed text from AI:', parsedText);
   } catch (error: any) {
-    console.error('[itineraryParser] OpenAI API call failed');
+    console.error('[itineraryParser] Backend API call failed');
     console.error('[itineraryParser] Error type:', error.constructor?.name);
     console.error('[itineraryParser] Error message:', error.message);
     console.error('[itineraryParser] Full error:', error);
-    throw new Error(`OpenAI API call failed: ${error.message}`);
+    throw new Error(`Backend API call failed: ${error.message}`);
   }
 
   // 3. Parse AI response
@@ -103,10 +99,10 @@ Output JSON array:
 
   console.log('[itineraryParser] Cleaned text:', cleanedText);
 
-  let parsed: any[];
+  let parsedData: any;
   try {
-    parsed = JSON.parse(cleanedText);
-    console.log('[itineraryParser] JSON parsed successfully:', parsed);
+    parsedData = JSON.parse(cleanedText);
+    console.log('[itineraryParser] JSON parsed successfully:', parsedData);
   } catch (error: any) {
     console.error('[itineraryParser] JSON parsing failed');
     console.error('[itineraryParser] Raw AI response:', parsedText);
@@ -115,16 +111,83 @@ Output JSON array:
     throw new Error('Failed to parse itinerary. Please try rephrasing your input.');
   }
 
+  // Handle both array format and object format
+  let parsed: any[];
+  if (Array.isArray(parsedData)) {
+    parsed = parsedData;
+  } else if (parsedData.attractions && Array.isArray(parsedData.attractions)) {
+    parsed = parsedData.attractions;
+  } else if (parsedData.places && Array.isArray(parsedData.places)) {
+    parsed = parsedData.places;
+  } else {
+    console.error('[itineraryParser] Unexpected format:', parsedData);
+    throw new Error('AI returned unexpected format. Please try again.');
+  }
+
   console.log('[itineraryParser] Mapping parsed data to ItineraryAttraction objects...');
-  const attractions: ItineraryAttraction[] = parsed.map((attr: any, idx: number) => ({
-    id: `attr-${Date.now()}-${idx}`,
-    name: attr.name,
-    estimatedTime: attr.estimatedTime || '',
-    estimatedDuration: attr.estimatedDuration || 60,
-    isPlaceholder: attr.isPlaceholder || false,
-    notes: attr.notes || text
-  }));
+  const attractions: ItineraryAttraction[] = parsed.map((attr: any, idx: number) => {
+    // Extract duration - handle various formats
+    let duration = 60; // default 1 hour
+    if (attr.estimatedDuration) {
+      duration = parseInt(attr.estimatedDuration);
+      if (isNaN(duration) || duration <= 0) duration = 60;
+    } else if (attr.duration) {
+      duration = parseInt(attr.duration);
+      if (isNaN(duration) || duration <= 0) duration = 60;
+    }
+
+    return {
+      id: `attr-${Date.now()}-${idx}`,
+      name: attr.name,
+      estimatedTime: '', // Will be calculated in frontend by time calculator
+      estimatedDuration: duration,
+      isPlaceholder: attr.isPlaceholder || false,
+      notes: attr.notes || text
+    };
+  });
   console.log('[itineraryParser] Created', attractions.length, 'attraction objects');
+
+  // 3.5. Extract hotel if provided by AI
+  let hotelLocation: DailyItinerary['hotelLocation'] = undefined;
+
+  // Find hotel entry (marked with isHotel: true by AI)
+  const hotelEntry = parsed.find((attr: any) => attr.isHotel === true);
+
+  if (hotelEntry) {
+    console.log('[itineraryParser] Hotel found:', hotelEntry.name);
+
+    // Remove "Hotel: " prefix for display name
+    const hotelDisplayName = hotelEntry.name.replace(/^Hotel:\s*/i, '').trim();
+    // Keep "Hotel" in geocoding query to bias Google toward hotel results
+    const hotelSearchQuery = `Hotel ${hotelDisplayName}`;
+    console.log('[itineraryParser] Hotel geocoding query:', hotelSearchQuery);
+
+    // Geocode hotel location
+    const hotelCoords = await geocodeAttraction(hotelSearchQuery, cityId);
+
+    if (hotelCoords) {
+      hotelLocation = {
+        name: hotelDisplayName,
+        coordinates: hotelCoords,
+        source: 'user_provided'
+      };
+      console.log('[itineraryParser] Hotel geocoded:', hotelDisplayName);
+    }
+
+    // Remove hotel from attractions list (it's not a visit destination)
+    const hotelId = `attr-${Date.now()}-${parsed.indexOf(hotelEntry)}`;
+    const attractionsWithoutHotel = attractions.filter(a => {
+      // Filter by comparing names since hotel hasn't been added to attractions yet
+      return !hotelEntry.name.includes(a.name) && a.name !== hotelEntry.name;
+    });
+
+    // Update attractions array only if we actually removed the hotel
+    if (attractionsWithoutHotel.length < attractions.length) {
+      attractions.length = 0;
+      attractions.push(...attractionsWithoutHotel);
+      console.log('[itineraryParser] Removed hotel from attractions list');
+    }
+  }
 
   // 4. Update token usage
   console.log('[itineraryParser] Updating token usage...');
@@ -144,7 +207,7 @@ Output JSON array:
   }
 
   console.log('[itineraryParser] Parse complete, returning results');
-  return { attractions, tokenUsage: updatedUsage, warning };
+  return { attractions, hotelLocation, tokenUsage: updatedUsage, warning };
 }
 
 // Token tracking helpers

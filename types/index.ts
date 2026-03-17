@@ -111,10 +111,18 @@ export interface Restaurant {
   hours?: {
     [day: string]: string; // "Monday": "9:00 AM - 10:00 PM"
   };
+  weeklyHours?: {
+    [day: string]: { open: string; close: string }[] | 'closed';
+  };
   imageUrl?: string;
   photoReference?: string; // Google Photos API reference
   placeId?: string; // Google Place ID for details lookup
   dataCachedAt?: number;
+  // IMPROVEMENT 2: Reservation urgency
+  reservationRequired?: 'none' | 'recommended' | 'essential';
+  reservationLeadDays?: number;  // How many days ahead to book (e.g. 7, 14, 30)
+  reservationNotes?: string;     // e.g. "Book via TheFork, opens 30 days ahead"
+  type?: 'restaurant' | 'bakery' | 'patisserie' | 'gelateria' | 'bacaro' | 'trattoria' | 'osteria' | 'pizzeria';
 }
 
 // Itinerary-driven restaurant recommendation types
@@ -123,6 +131,11 @@ export interface DailyItinerary {
   date: string; // "2025-04-15"
   cityId: string;
   attractions: ItineraryAttraction[];
+  hotelLocation?: {  // Optional hotel location
+    name: string;
+    coordinates: { latitude: number; longitude: number };
+    source: 'user_provided' | 'inferred_from_first_attraction';
+  };
   createdAt: number;
   updatedAt: number;
 }
@@ -142,6 +155,7 @@ export interface RoutePath {
   points: RoutePoint[];
   totalDistance: number; // meters
   estimatedDuration: number; // minutes
+  routeSource?: 'osrm' | 'fallback';
 }
 
 export interface RoutePoint {
@@ -153,7 +167,7 @@ export interface RoutePoint {
 
 // Enhanced restaurant with context
 export interface RestaurantRecommendation extends Restaurant {
-  contextScore: number; // 0-100 composite score
+  contextScore: number; // 0-110 composite score
   touristTrapScore: number; // 0-100 (higher = more tourist trap)
   mealType: 'breakfast' | 'lunch' | 'dinner' | 'snack';
   routeContext: {
@@ -163,8 +177,12 @@ export interface RestaurantRecommendation extends Restaurant {
     walkTime: number; // minutes
     routeFit: string; // "5 min walk toward next stop"
   };
+  scoreBreakdown?: ScoreBreakdown; // Optional: cached score breakdown for UI display
   signatureDish?: SignatureDish;
   localTip?: string;
+  // IMPROVEMENT 1: Meal time awareness
+  timeWarning?: string;     // e.g. "Lunch service typically ends at 14:30"
+  urgency?: 'upcoming' | 'active' | 'closing_soon' | 'closed';
 }
 
 export interface SignatureDish {
@@ -198,14 +216,18 @@ export interface RestaurantInsights {
   source: 'manual' | 'ai' | 'cache';
 }
 
-// Score breakdown for transparency
+// Score breakdown for transparency (v5 max values)
 export interface ScoreBreakdown {
-  quality: number;      // 0-30
-  authenticity: number; // 0-25
-  convenience: number;  // 0-25
-  timing: number;       // 0-15
-  curation: number;     // 0-5
-  total: number;        // 0-100
+  quality: number;           // 0-25
+  authenticity: number;      // 0-20
+  convenience: number;       // 0-43 (distance + progression + hotel bonus)
+  timing: number;            // 0-15
+  curation: number;          // 0-5
+  total: number;             // 0-110 (includes +2 accessibility bonus not in breakdown)
+  // v6: Convenience sub-components for debugging and UI
+  distanceScore: number;     // 0-43 (distance from route)
+  progressionScore: number;  // -15 to +5 (meal zone / direction)
+  hotelBonus: number;        // 0 or +5 (hotel proximity bonus)
 }
 
 // Enhanced restaurant with AI insights
@@ -221,6 +243,19 @@ export interface EnhancedRestaurant extends Restaurant {
     walkTime: number; // minutes
     routeFit: string;
   };
+  // IMPROVEMENT 1: Meal time awareness
+  timeWarning?: string;     // e.g. "Lunch service typically ends at 14:30"
+  urgency?: 'upcoming' | 'active' | 'closing_soon' | 'closed';
+  // IMPROVEMENT 2: Reservation urgency
+  reservationUrgency?: {
+    required: 'none' | 'recommended' | 'essential';
+    leadDays?: number;
+    notes?: string;
+    warningMessage: string;  // Human readable: "Book at least 2 weeks ahead for April"
+  };
+  // AI data quality (only present for AI-generated Venice data on first load)
+  validationWarning?: string;    // "AI data quality: 72/100"
+  validationScore?: number;      // 0-100, only present if validation ran
 }
 
 // Cache entry for AI-generated data
@@ -237,4 +272,34 @@ export interface CachedCityData {
 export interface UserSettings {
   dietaryPreferences: DietaryPreferences;
   selectedCityId?: string;
+}
+
+// Bounding box for route corridor search
+export interface BoundingBox {
+  north: number;
+  south: number;
+  east: number;
+  west: number;
+}
+
+// OSRM API response types
+export interface OSRMRoute {
+  code: string;
+  routes: Array<{
+    geometry: {
+      coordinates: Array<[number, number]>; // [lon, lat] format
+    };
+    distance: number; // meters
+    duration: number; // seconds
+  }>;
+}
+
+// Routing profile (auto-detected per city)
+export interface RoutingProfile {
+  corridorMeters: number;
+  engine: 'osrm' | 'graphhopper';
+  detourRatio: number;
+  reason: string;
+  // IMPROVEMENT 3: Venice walk time multiplier
+  cityWalkMultiplier: number;  // Multiply all walk time estimates by this (1.0 = no adjustment, 1.5 = Venice)
 }

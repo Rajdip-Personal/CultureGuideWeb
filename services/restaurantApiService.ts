@@ -11,9 +11,12 @@
 
 import { Platform } from 'react-native';
 import { API_CONFIG, RESTAURANT_TYPES } from '../config/api';
-import { Restaurant } from '../types';
+import { Restaurant, RoutePath, BoundingBox } from '../types';
 import { getFamousDishes } from './dishesService';
 import { mockRestaurants } from '../data/mockRestaurants';
+import { BACKEND_URL, API_KEY } from '../config/backend';
+import { getRouteBoundingBox, filterByRouteProximity } from '../utils/routeCorridorSearch';
+import { calculateDistance } from '../utils/routePathGenerator';
 
 const PLACES_API_BASE = 'https://maps.googleapis.com/maps/api/place';
 
@@ -32,47 +35,28 @@ export async function searchNearbyRestaurants(
   params: RestaurantSearchParams
 ): Promise<Restaurant[]> {
   try {
-    // Web platform: Use mock data (CORS limitation with Google Places API)
-    if (Platform.OS === 'web') {
-      console.log('Web platform detected: Using mock restaurant data');
-      await delay(800); // Simulate API delay
+    // All platforms: Use backend API proxy for secure API calls
+    console.log('Searching nearby restaurants via backend:', params);
 
-      // Filter mock restaurants for the requested city
-      const cityRestaurants = mockRestaurants
-        .filter(r => r.cityId === params.cityId)
-        .map(r => ({
-          ...r,
-          // Recalculate distance from search location
-          distance: calculateMockDistance(
-            params.latitude,
-            params.longitude,
-            r.coordinates.latitude,
-            r.coordinates.longitude
-          ),
-        }))
-        .sort((a, b) => (a.distance || 0) - (b.distance || 0));
+    // Call backend API proxy
+    const response = await fetch(`${BACKEND_URL}/api/places/search`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-API-Key': API_KEY,
+      },
+      body: JSON.stringify({
+        latitude: params.latitude,
+        longitude: params.longitude,
+        radius: params.radius,
+        type: 'restaurant',
+      }),
+    });
 
-      console.log(`Mock data: ${cityRestaurants.length} restaurants for ${params.cityId}`);
-      return cityRestaurants;
+    if (!response.ok) {
+      throw new Error(`Backend API error: ${response.statusText}`);
     }
 
-    // iOS/Android: Use real Google Places API
-    const apiKey = API_CONFIG.GOOGLE_PLACES_API_KEY;
-
-    if (!apiKey || apiKey === 'your_api_key_here') {
-      throw new Error(
-        'Google Places API key not configured. Please add EXPO_PUBLIC_GOOGLE_PLACES_API_KEY to .env.local'
-      );
-    }
-
-    console.log('Searching nearby restaurants:', params);
-
-    // Build Nearby Search URL
-    const location = `${params.latitude},${params.longitude}`;
-    const url = `${PLACES_API_BASE}/nearbysearch/json?location=${location}&radius=${params.radius}&type=restaurant&key=${apiKey}`;
-
-    // Nearby Search API call using fetch
-    const response = await fetch(url);
     const data = await response.json();
 
     if (data.status !== 'OK' && data.status !== 'ZERO_RESULTS') {
@@ -137,26 +121,20 @@ export async function fetchRestaurantDetails(
   cityId: string
 ): Promise<Restaurant | null> {
   try {
-    const apiKey = API_CONFIG.GOOGLE_PLACES_API_KEY;
+    console.log(`Fetching restaurant details for ${placeId} via backend`);
 
-    // Build Place Details URL
-    const fields = [
-      'place_id',
-      'name',
-      'formatted_address',
-      'geometry',
-      'rating',
-      'user_ratings_total',
-      'price_level',
-      'types',
-      'opening_hours',
-      'photos',
-    ].join(',');
+    // Call backend API proxy for place details
+    const response = await fetch(`${BACKEND_URL}/api/places/details/${placeId}`, {
+      headers: {
+        'X-API-Key': API_KEY,
+      },
+    });
 
-    const url = `${PLACES_API_BASE}/details/json?place_id=${placeId}&fields=${fields}&key=${apiKey}`;
+    if (!response.ok) {
+      console.error(`Backend API error: ${response.statusText}`);
+      return null;
+    }
 
-    // Place Details API call using fetch
-    const response = await fetch(url);
     const data = await response.json();
 
     if (data.status !== 'OK') {
@@ -353,69 +331,78 @@ export async function handleApiError(error: any, retryCount: number = 0): Promis
 }
 
 /**
- * Search for restaurants along a route path
- * Searches around each route point and deduplicates results
+ * Search for restaurants along a route path using bounding box approach
+ * Makes a single API call to cover the entire route, then filters by corridor proximity
  *
  * @param routePath - The route path from daily itinerary
  * @param cityId - The city identifier
- * @param searchRadius - Radius in meters to search around each point (default: 300m)
- * @returns Array of unique restaurants along the route
+ * @param corridorMeters - Corridor width in meters for filtering (default: 400m)
+ * @returns Array of restaurants within corridor along the route
  */
 export async function searchRestaurantsAlongRoute(
-  routePath: { points: Array<{ coordinates: { latitude: number; longitude: number } }> },
+  routePath: RoutePath,
   cityId: string,
-  searchRadius: number = 300
+  corridorMeters: number = 400
 ): Promise<Restaurant[]> {
-  console.log('[restaurantApiService] Searching restaurants along route');
-  console.log('[restaurantApiService] Route points:', routePath.points.length);
-  console.log('[restaurantApiService] Search radius:', searchRadius, 'meters');
+  console.log(`[restaurantApiService] Searching restaurants along route with corridor filter (${corridorMeters}m)`);
 
   if (routePath.points.length === 0) {
-    console.warn('[restaurantApiService] No route points provided');
+    console.warn('[restaurantApiService] Empty route path');
     return [];
   }
 
-  const allRestaurants: Restaurant[] = [];
-  const seenIds = new Set<string>();
+  // Step 1: Calculate bounding box with buffer
+  const searchBufferMeters = corridorMeters + 100;  // Slightly larger for search
+  const bbox = getRouteBoundingBox(routePath, searchBufferMeters);
 
-  // Search around each route point
-  for (let i = 0; i < routePath.points.length; i++) {
-    const point = routePath.points[i];
+  // Step 2: Calculate center point and radius to cover entire bounding box
+  const center = {
+    latitude: (bbox.north + bbox.south) / 2,
+    longitude: (bbox.east + bbox.west) / 2
+  };
 
-    try {
-      console.log(`[restaurantApiService] Searching point ${i + 1}/${routePath.points.length}`);
+  const radius = calculateBBoxRadius(bbox, center);
+  console.log(`[restaurantApiService] Center: ${center.latitude.toFixed(4)},${center.longitude.toFixed(4)}, Radius: ${Math.round(radius)}m`);
 
-      const restaurants = await searchNearbyRestaurants({
-        latitude: point.coordinates.latitude,
-        longitude: point.coordinates.longitude,
-        radius: searchRadius,
-        cityId
-      });
+  // Step 3: Single Google Places search (1 API call instead of 10-20)
+  const restaurants = await searchNearbyRestaurants({
+    latitude: center.latitude,
+    longitude: center.longitude,
+    radius: Math.min(radius, 5000),  // Cap at 5km (Google Places limit)
+    cityId,
+  });
 
-      console.log(`[restaurantApiService] Found ${restaurants.length} restaurants at point ${i + 1}`);
+  console.log(`[restaurantApiService] Found ${restaurants.length} restaurants in bounding box`);
 
-      // Deduplicate by restaurant ID
-      for (const restaurant of restaurants) {
-        if (!seenIds.has(restaurant.id)) {
-          seenIds.add(restaurant.id);
-          allRestaurants.push(restaurant);
-        }
-      }
+  // Step 4: Filter by corridor proximity (removes restaurants in bbox corners)
+  const filtered = filterByRouteProximity(restaurants, routePath, corridorMeters);
 
-      // Rate limiting: wait between route point searches
-      if (i < routePath.points.length - 1) {
-        await delay(100);
-      }
-    } catch (error) {
-      console.error(`[restaurantApiService] Failed to search at point ${i + 1}:`, error);
-      // Continue with next point instead of failing completely
-    }
-  }
+  console.log(`[restaurantApiService] ${filtered.length} restaurants within ${corridorMeters}m corridor`);
 
-  console.log('[restaurantApiService] Total unique restaurants found:', allRestaurants.length);
-  console.log('[restaurantApiService] Search complete');
+  return filtered;
+}
 
-  return allRestaurants;
+/**
+ * Calculate radius that covers entire bounding box
+ * Returns the maximum distance from center to any corner
+ */
+function calculateBBoxRadius(
+  bbox: BoundingBox,
+  center: { latitude: number; longitude: number }
+): number {
+  // Calculate distance from center to each corner
+  const corners = [
+    { latitude: bbox.north, longitude: bbox.east },
+    { latitude: bbox.north, longitude: bbox.west },
+    { latitude: bbox.south, longitude: bbox.east },
+    { latitude: bbox.south, longitude: bbox.west }
+  ];
+
+  const distances = corners.map(corner =>
+    calculateDistance(center, corner)
+  );
+
+  return Math.max(...distances);
 }
 
 /**
@@ -430,14 +417,19 @@ export async function getRestaurantReviews(
   editorialSummary?: string;
 }> {
   try {
-    console.log(`[restaurantApiService] Fetching reviews for place: ${placeId}`);
+    console.log(`[restaurantApiService] Fetching reviews for place: ${placeId} via backend`);
 
-    const response = await fetch(
-      `https://maps.googleapis.com/maps/api/place/details/json?` +
-      `place_id=${placeId}&` +
-      `fields=reviews,editorial_summary&` +
-      `key=${process.env.EXPO_PUBLIC_GOOGLE_PLACES_API_KEY}`
-    );
+    // Call backend API proxy with reviews and editorial_summary fields
+    const response = await fetch(`${BACKEND_URL}/api/places/details/${placeId}`, {
+      headers: {
+        'X-API-Key': API_KEY,
+      },
+    });
+
+    if (!response.ok) {
+      console.error('[restaurantApiService] Backend API error:', response.statusText);
+      return { reviews: [] };
+    }
 
     const data = await response.json();
 

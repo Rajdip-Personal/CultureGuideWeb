@@ -10,9 +10,14 @@
 import { EnhancedRestaurant, RoutePath, ItineraryAttraction, Restaurant } from '../types';
 import { searchRestaurantsAlongRoute, getRestaurantReviews } from './restaurantApiService';
 import { extractInsightsFromReviews, batchExtractInsights } from './aiReviewAnalyzer';
-import { rankRestaurantsForMeal } from '../utils/recommendationRanker';
+import { rankRestaurantsForMeal, evaluateRecommendationQuality, SCORING_VERSION } from '../utils/recommendationRanker';
 import { storageService } from './storageService';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { detectRoutingProfile } from '../utils/routingProfileDetector';
+import { getMealTimeContext, getMealTimeWarning } from '../utils/mealTimeResolver';
+import { API_CONFIG } from '../config/api';
+import { validateAIGeneratedRestaurants } from './aiDataValidator';
+import { errorLogger, addBreadcrumb, trackPerformance } from './errorLogger';
 
 /**
  * Main orchestrator: Manual → Cache → AI
@@ -24,17 +29,48 @@ export async function getRestaurantRecommendations(
   mealType: 'breakfast' | 'lunch' | 'dinner' | 'snack'
 ): Promise<{
   recommendations: EnhancedRestaurant[];
-  source: 'manual' | 'cache' | 'ai';
+  source: 'manual' | 'cache' | 'ai' | 'stale_cache';
   cost: number;
   cacheHit: boolean;
+  staleCacheWarning?: string;
+  offlineError?: string;
 }> {
+  const startTime = Date.now();
 
-  console.log(`[HybridEngine] Getting ${mealType} recommendations for ${cityId}`);
+  try {
+    console.log(`[HybridEngine] Getting ${mealType} recommendations for ${cityId}`);
+    addBreadcrumb('recommendation_engine', `Getting ${mealType} recommendations`, {
+      cityId,
+      mealType,
+      attractionCount: attractions.length,
+      routePoints: routePath.points.length,
+    });
 
-  // Tier 1: Check manual curation
-  const manualData = await getManualRestaurants(cityId);
-  if (manualData && manualData.length >= 10) {
-    console.log(`[HybridEngine] Using manual curation (${manualData.length} restaurants)`);
+    // IMPROVEMENT 1: Real-time meal time awareness
+    const mealTimeContext = getMealTimeContext(new Date());
+    const { meal: activeMeal, urgency } = mealTimeContext.activeMeal;
+    console.log(`[HybridEngine] Active meal=${activeMeal} urgency=${urgency} time=${new Date().toLocaleTimeString('en-US', { hour12: false })}`);
+
+    // NEW: Detect routing profile for this city
+    const profile = await detectRoutingProfile(cityId, attractions);
+    console.log(`[HybridEngine] Using routing profile: ${profile.corridorMeters}m corridor (${profile.reason})`);
+    addBreadcrumb('routing', 'Routing profile detected', {
+      cityId,
+      corridorMeters: profile.corridorMeters,
+      cityWalkMultiplier: profile.cityWalkMultiplier,
+      reason: profile.reason,
+    });
+
+    // Tier 1: Check manual curation
+    const manualData = await getManualRestaurants(cityId);
+    addBreadcrumb('recommendation_tier', 'Tier 1: Checking manual curation', {
+      cityId,
+      mealType,
+      manualRestaurantCount: manualData?.length || 0,
+    });
+
+    if (manualData && manualData.length >= 10) {
+      console.log(`[HybridEngine] Using manual curation (${manualData.length} restaurants)`);
 
     // Dynamic count: breakfast is lighter (3-4 items), lunch/dinner get 5
     const maxCount = mealType === 'breakfast' ? 3 : 5;
@@ -46,52 +82,231 @@ export async function getRestaurantRecommendations(
       attractions,
       new Date(),
       cityId,
-      maxCount
+      maxCount,
+      profile.cityWalkMultiplier  // IMPROVEMENT 3: Apply city-specific walk time multiplier
     );
 
-    return {
-      recommendations: ranked,
-      source: 'manual',
-      cost: 0,
-      cacheHit: false
-    };
-  } else if (manualData && manualData.length < 10) {
-    // Manual file exists but insufficient data (<10 restaurants) - use AI
-    console.log(`[HybridEngine] Manual data insufficient (${manualData.length} restaurants), will check cache → AI`);
-  }
+    // Evaluate manual recommendations quality
+    const quality = evaluateRecommendationQuality(ranked);
+    console.log(`[HybridEngine] Manual data quality:`, quality);
+
+      if (quality.isGoodQuality) {
+        // Attach time warnings if meal window is closed
+        const recommendationsWithTimeWarning = ranked.map(rec => ({
+          ...rec,
+          timeWarning: urgency === 'closed' ? getMealTimeWarning(mealType as any, urgency) : undefined,
+          urgency: urgency
+        }));
+
+        const duration = Date.now() - startTime;
+        addBreadcrumb('recommendation_tier', 'Tier 1 SUCCESS: Using manual curation', {
+          cityId,
+          mealType,
+          count: recommendationsWithTimeWarning.length,
+          qualityAvgScore: quality.avgScore,
+        });
+        trackPerformance('getRestaurantRecommendations', duration, true, {
+          cityId,
+          mealType,
+          source: 'manual',
+          recommendationCount: recommendationsWithTimeWarning.length,
+        });
+
+        return {
+          recommendations: recommendationsWithTimeWarning,
+          source: 'manual',
+          cost: 0,
+          cacheHit: false
+        };
+      } else {
+        console.log(`[HybridEngine] Manual data quality poor: ${quality.reason}, will try cache/AI`);
+        addBreadcrumb('recommendation_tier', 'Tier 1 SKIP: Manual quality poor', {
+          cityId,
+          mealType,
+          reason: quality.reason,
+          avgScore: quality.avgScore,
+        }, 'warning');
+        // Continue to next tier
+      }
+    } else if (manualData && manualData.length < 10) {
+      // Manual file exists but insufficient data (<10 restaurants) - use AI
+      console.log(`[HybridEngine] Manual data insufficient (${manualData.length} restaurants), will check cache → AI`);
+      addBreadcrumb('recommendation_tier', 'Tier 1 SKIP: Insufficient manual data', {
+        cityId,
+        mealType,
+        count: manualData.length,
+      }, 'warning');
+    }
 
   // Tier 2: Check cache
   const routeHash = generateRouteHash(routePath);
   const cached = await getCachedRecommendations(cityId, routeHash, mealType);
   if (cached) {
-    console.log(`[HybridEngine] Using cached data (saved $${cached.savedCost.toFixed(2)})`);
+    console.log(`[HybridEngine] Found cached data for ${mealType}`);
 
-    return {
-      recommendations: cached.recommendations,
-      source: 'cache',
-      cost: 0,
-      cacheHit: true
+    // IMPORTANT: Evaluate cached recommendation quality
+    const quality = evaluateRecommendationQuality(cached.recommendations);
+    console.log(`[HybridEngine] Cache quality check:`, quality);
+
+    if (quality.isGoodQuality) {
+      console.log(`[HybridEngine] ✅ Using cached data (quality OK, saved $${cached.savedCost.toFixed(2)})`);
+
+      // Attach time warnings if meal window is closed
+      const recommendationsWithTimeWarning = cached.recommendations.map(rec => ({
+        ...rec,
+        timeWarning: urgency === 'closed' ? getMealTimeWarning(mealType as any, urgency) : undefined,
+        urgency: urgency
+      }));
+
+      return {
+        recommendations: recommendationsWithTimeWarning,
+        source: 'cache',
+        cost: 0,
+        cacheHit: true
+      };
+    } else {
+      console.log(`[HybridEngine] ❌ Cache quality poor: ${quality.reason}`);
+      console.log(`[HybridEngine] Will regenerate with AI for better recommendations`);
+      // Continue to Tier 3 (AI generation)
+    }
+  }
+
+  // Tier 3: Generate with AI (with single retry on failure)
+  console.log(`[HybridEngine] Generating with AI (will cost ~$0.16 per meal: $0.02 search + $0.14 API)`);
+  let aiResult: { recommendations: EnhancedRestaurant[]; cost: number };
+  try {
+    aiResult = await generateWithAI(
+      cityId,
+      routePath,
+      attractions,
+      mealType,
+      profile.corridorMeters,
+      API_CONFIG.MAX_RESTAURANTS_PER_SEARCH,
+      profile.cityWalkMultiplier
+    );
+  } catch (firstError) {
+    console.warn('[HybridEngine] AI generation failed, retrying in 2s...', (firstError as Error).message);
+    await new Promise(resolve => setTimeout(resolve, 2000));
+    try {
+      aiResult = await generateWithAI(
+        cityId,
+        routePath,
+        attractions,
+        mealType,
+        profile.corridorMeters,
+        API_CONFIG.MAX_RESTAURANTS_PER_SEARCH,
+        profile.cityWalkMultiplier
+      );
+    } catch (retryError) {
+      console.error('[HybridEngine] AI generation retry also failed:', (retryError as Error).message);
+      await errorLogger.captureError(retryError as Error, { cityId, mealType, phase: 'tier3_retry' }, 'error');
+
+      // Stale cache fallback: try to recover ANY cached data for this city+meal
+      const staleCache = await storageService.findAnyCacheForMeal(cityId, mealType);
+      if (staleCache && staleCache.recommendations.length > 0) {
+        console.warn(`[HybridEngine] Recovered ${staleCache.recommendations.length} results from stale cache (${staleCache.isStale ? 'expired' : 'fresh'})`);
+        const duration = Date.now() - startTime;
+        trackPerformance('getRestaurantRecommendations', duration, true, {
+          cityId, mealType, source: 'stale_cache',
+          recommendationCount: staleCache.recommendations.length,
+        });
+        return {
+          recommendations: staleCache.recommendations,
+          source: 'stale_cache',
+          cost: 0,
+          cacheHit: true,
+          staleCacheWarning: staleCache.staleCacheWarning,
+        };
+      }
+
+      // No cache at all — return empty with offline error
+      console.error('[HybridEngine] No stale cache available either — returning empty');
+      aiResult = { recommendations: [], cost: 0 };
+    }
+  }
+
+  // Validate AI-generated data before caching
+  let validationResult;
+  try {
+    validationResult = validateAIGeneratedRestaurants(aiResult.recommendations, cityId);
+  } catch (error) {
+    console.error('[HybridEngine] Validation failed with error, treating as valid:', error);
+    validationResult = {
+      isValid: true,
+      score: 50,
+      issues: [],
+      warnings: [],
+      passedChecks: []
     };
   }
 
-  // Tier 3: Generate with AI
-  console.log(`[HybridEngine] Generating with AI (will cost ~$0.40, optimized)`);
-  const aiResult = await generateWithAI(cityId, routePath, attractions, mealType);
-
-  // Cache for 7 days ONLY if we got results (don't cache failures/empty results)
+  // Cache for 7 days if valid, 24 hours if quality is poor
   if (aiResult.recommendations.length > 0) {
-    await cacheRecommendations(cityId, routeHash, mealType, aiResult.recommendations, aiResult.cost);
-    console.log(`[HybridEngine] Cached ${aiResult.recommendations.length} recommendations`);
+    const ttlHours = validationResult.isValid ? 168 : 24; // 7 days or 1 day
+    await cacheRecommendations(cityId, routeHash, mealType, aiResult.recommendations, aiResult.cost, ttlHours);
+
+    if (validationResult.isValid) {
+      console.log(`[HybridEngine] AI results validated (score=${validationResult.score}), cached for 7 days`);
+    } else {
+      console.log(`[HybridEngine] AI results failed validation (score=${validationResult.score}), cached for 24h only`);
+    }
   } else {
     console.warn(`[HybridEngine] NOT caching - no recommendations found (likely API error)`);
   }
 
-  return {
-    recommendations: aiResult.recommendations,
-    source: 'ai',
-    cost: aiResult.cost,
-    cacheHit: false
-  };
+    // Attach validation metadata and time warnings
+    const recommendationsWithMetadata = aiResult.recommendations.map(rec => ({
+      ...rec,
+      timeWarning: urgency === 'closed' ? getMealTimeWarning(mealType as any, urgency) : undefined,
+      urgency: urgency,
+      validationWarning: validationResult.isValid
+        ? undefined
+        : `AI data quality: ${validationResult.score}/100`,
+      validationScore: validationResult.score
+    }));
+
+    const duration = Date.now() - startTime;
+    trackPerformance('getRestaurantRecommendations', duration, true, {
+      cityId,
+      mealType,
+      source: 'ai',
+      recommendationCount: recommendationsWithMetadata.length,
+      cost: aiResult.cost,
+    });
+
+    return {
+      recommendations: recommendationsWithMetadata,
+      source: 'ai',
+      cost: aiResult.cost,
+      cacheHit: false
+    };
+  } catch (error) {
+    const duration = Date.now() - startTime;
+    console.error('[HybridEngine] Failed to get recommendations:', error);
+
+    await errorLogger.captureError(error as Error, {
+      function: 'getRestaurantRecommendations',
+      cityId,
+      mealType,
+      attractionCount: attractions.length,
+      routePointCount: routePath.points.length,
+      duration,
+    }, 'error');
+
+    trackPerformance('getRestaurantRecommendations', duration, false, {
+      cityId,
+      mealType,
+      error: (error as Error).message,
+    });
+
+    // Return empty result to prevent app crash
+    return {
+      recommendations: [],
+      source: 'ai',
+      cost: 0,
+      cacheHit: false
+    };
+  }
 }
 
 /**
@@ -123,16 +338,21 @@ async function getManualRestaurants(cityId: string): Promise<EnhancedRestaurant[
 
 /**
  * Generate recommendations using AI
- * Cost: ~$0.60 per city/route combination
+ * Cost: ~$0.16 per meal (optimized from $0.46 with bounding box search)
+ * Breakdown: $0.02 (single bounding box search) + $0.14 (6-8 reviews + insights)
  *
- * @param count - Number of restaurants to generate (default: 30 for cross-meal deduplication)
+ * @param corridorMeters - Corridor width for restaurant search (auto-detected from routing profile)
+ * @param count - Number of restaurants to generate (default from API_CONFIG.MAX_RESTAURANTS_PER_SEARCH)
+ * @param cityWalkMultiplier - City-specific walk time multiplier (1.0 = no adjustment, 1.5 = Venice)
  */
 async function generateWithAI(
   cityId: string,
   routePath: RoutePath,
   attractions: ItineraryAttraction[],
   mealType: 'breakfast' | 'lunch' | 'dinner' | 'snack',
-  count: number = 30
+  corridorMeters: number = 400,
+  count: number = API_CONFIG.MAX_RESTAURANTS_PER_SEARCH,
+  cityWalkMultiplier: number = 1.0  // IMPROVEMENT 3: City-specific walk time multiplier
 ): Promise<{
   recommendations: EnhancedRestaurant[];
   cost: number;
@@ -140,11 +360,11 @@ async function generateWithAI(
 
   let totalCost = 0;
 
-  // Step 1: Discover restaurants along route
-  console.log('[AI] Step 1: Discovering restaurants along route...');
-  const restaurants = await searchRestaurantsAlongRoute(routePath, cityId, 300);
+  // Step 1: Discover restaurants along route (now uses bounding box + corridor filter)
+  console.log(`[AI] Step 1: Discovering restaurants along route (corridor: ${corridorMeters}m)...`);
+  const restaurants = await searchRestaurantsAlongRoute(routePath, cityId, corridorMeters);
   console.log(`[AI] Found ${restaurants.length} restaurants along route`);
-  totalCost += 0.20; // ~10 search requests × $0.02
+  totalCost += 0.02; // Single bounding box search × $0.02
 
   // Step 2: Select top restaurants by rating (fetch more for cross-meal deduplication)
   const topRestaurants = restaurants
@@ -204,6 +424,7 @@ async function generateWithAI(
     ...r,
     insights: insights[i],
     contextScore: 0, // Will be calculated by ranker
+    mealType,  // Add meal type for typing consistency
     routeContext: {
       position: 'between' as const,
       nearbyAttraction: '',
@@ -222,7 +443,8 @@ async function generateWithAI(
     attractions,
     new Date(),
     cityId,
-    maxCount
+    maxCount,
+    cityWalkMultiplier  // IMPROVEMENT 3: Apply city-specific walk time multiplier
   );
 
   console.log(`[AI] Complete! Generated ${ranked.length} recommendations for $${totalCost.toFixed(2)}`);
@@ -256,16 +478,18 @@ function generateRouteHash(routePath: RoutePath): string {
 }
 
 /**
- * Cache recommendations for 7 days
+ * Cache recommendations with configurable TTL
+ * @param ttlHours - Time to live in hours (default 168 = 7 days)
  */
 async function cacheRecommendations(
   cityId: string,
   routeHash: string,
   mealType: string,
   recommendations: EnhancedRestaurant[],
-  cost: number
+  cost: number,
+  ttlHours: number = 168 // Default 7 days
 ): Promise<void> {
-  const cacheKey = `@culture_guide:ai_cache:${cityId}:${routeHash}:${mealType}`;
+  const cacheKey = `@culture_guide:ai_cache:${cityId}:${routeHash}:${mealType}:v${SCORING_VERSION}`;
 
   const cacheData = {
     cityId,
@@ -273,12 +497,13 @@ async function cacheRecommendations(
     mealType,
     recommendations,
     generatedAt: Date.now(),
-    expiresAt: Date.now() + (7 * 24 * 60 * 60 * 1000), // 7 days
+    expiresAt: Date.now() + (ttlHours * 60 * 60 * 1000), // ttlHours in milliseconds
     cost
   };
 
   await storageService.setItem(cacheKey, JSON.stringify(cacheData));
-  console.log(`[Cache] Stored recommendations for ${cityId}:${mealType} (expires in 7 days)`);
+  const ttlDays = ttlHours / 24;
+  console.log(`[Cache] Stored recommendations for ${cityId}:${mealType} (expires in ${ttlDays} days)`);
 }
 
 /**
@@ -289,7 +514,7 @@ async function getCachedRecommendations(
   routeHash: string,
   mealType: string
 ): Promise<{ recommendations: EnhancedRestaurant[]; savedCost: number } | null> {
-  const cacheKey = `@culture_guide:ai_cache:${cityId}:${routeHash}:${mealType}`;
+  const cacheKey = `@culture_guide:ai_cache:${cityId}:${routeHash}:${mealType}:v${SCORING_VERSION}`;
 
   const cached = await storageService.getItem(cacheKey);
   if (!cached) {
@@ -415,13 +640,13 @@ export async function getAllMealsRecommendations(
   breakfast: EnhancedRestaurant[];
   lunch: EnhancedRestaurant[];
   dinner: EnhancedRestaurant[];
-  source: 'manual' | 'cache' | 'ai';
+  source: 'manual' | 'cache' | 'ai' | 'stale_cache';
   cost: number;
 }> {
   console.log('[HybridEngine] Getting all meals with cross-meal deduplication');
 
   let totalCost = 0;
-  let overallSource: 'manual' | 'cache' | 'ai' = 'manual';
+  let overallSource: 'manual' | 'cache' | 'ai' | 'stale_cache' = 'manual';
   const usedRestaurantIds = new Set<string>();
   const routeHash = generateRouteHash(routePath);
 
@@ -454,70 +679,108 @@ export async function getAllMealsRecommendations(
   if (dinner.length === 0) emptyMeals.push('dinner');
 
   if (emptyMeals.length > 0) {
-    console.warn(`[HybridEngine] Empty meals detected: ${emptyMeals.join(', ')} - generating AI for all at once`);
+    console.warn(`[HybridEngine] Empty meals detected: ${emptyMeals.join(', ')} - generating AI separately for each`);
 
     // Clear cache for all empty meals
     for (const meal of emptyMeals) {
-      const cacheKey = `@culture_guide:ai_cache:${cityId}:${routeHash}:${meal}`;
+      const cacheKey = `@culture_guide:ai_cache:${cityId}:${routeHash}:${meal}:v${SCORING_VERSION}`;
       await AsyncStorage.removeItem(cacheKey);
     }
 
-    // Generate AI with enough restaurants for all meals (10 per meal to ensure variety after dedup)
-    const restaurantCount = emptyMeals.length * 10;
-    console.log(`[HybridEngine] Generating ${restaurantCount} restaurants for ${emptyMeals.length} meals`);
+    // Track validation results for summary logging
+    const mealValidations: Record<string, { score: number; issues: number }> = {};
 
-    const aiResult = await generateWithAI(cityId, routePath, attractions, 'lunch', restaurantCount);
-    totalCost += aiResult.cost;
-    overallSource = 'ai';
-
-    // Get all AI-generated restaurants
-    let allRestaurants = aiResult.recommendations;
-
-    // Apply existing deduplication (remove already-used restaurants from breakfast)
-    allRestaurants = allRestaurants.filter(r => !usedRestaurantIds.has(r.id));
-
-    console.log(`[HybridEngine] AI generated ${allRestaurants.length} unique restaurants after dedup`);
-
-    // Rank and distribute restaurants across empty meals
-    const maxPerMeal = Math.ceil(allRestaurants.length / emptyMeals.length);
-
+    // Generate AI separately for each empty meal
+    // This ensures each meal gets properly ranked restaurants for its route zone
     for (const meal of emptyMeals) {
-      // Rank for this specific meal type
-      const ranked = rankRestaurantsForMeal(
-        allRestaurants,
-        meal,
+      console.log(`[HybridEngine] Generating AI for ${meal}`);
+
+      const profile = await detectRoutingProfile(cityId, attractions);
+      const aiResult = await generateWithAI(
+        cityId,
         routePath,
         attractions,
-        new Date(),
-        cityId,
-        meal === 'breakfast' ? 3 : 5
+        meal,  // Each meal gets its own generation with proper ranking
+        profile.corridorMeters,
+        API_CONFIG.MAX_RESTAURANTS_PER_SEARCH,
+        profile.cityWalkMultiplier  // IMPROVEMENT 3: Apply city-specific walk time multiplier
       );
 
-      // Assign to the meal
+      totalCost += aiResult.cost;
+      overallSource = 'ai';
+
+      // Validate AI-generated data
+      let validationResult;
+      try {
+        validationResult = validateAIGeneratedRestaurants(aiResult.recommendations, cityId);
+        // Store for summary logging
+        mealValidations[meal] = {
+          score: validationResult.score,
+          issues: validationResult.issues.length
+        };
+      } catch (error) {
+        console.error(`[HybridEngine] Validation failed for ${meal}, treating as valid:`, error);
+        validationResult = {
+          isValid: true,
+          score: 50,
+          issues: [],
+          warnings: [],
+          passedChecks: []
+        };
+        mealValidations[meal] = { score: 50, issues: 0 };
+      }
+
+      // Filter out already-used restaurants (cross-meal deduplication)
+      const uniqueRestaurants = aiResult.recommendations.filter(r => !usedRestaurantIds.has(r.id));
+
+      // Attach validation metadata
+      const uniqueWithMetadata = uniqueRestaurants.map(r => ({
+        ...r,
+        validationWarning: validationResult.isValid
+          ? undefined
+          : `AI data quality: ${validationResult.score}/100`,
+        validationScore: validationResult.score
+      }));
+
+      // Assign to the appropriate meal
       if (meal === 'breakfast') {
-        breakfast = ranked;
+        breakfast = uniqueWithMetadata;
         breakfast.forEach(r => usedRestaurantIds.add(r.id));
       } else if (meal === 'lunch') {
-        lunch = ranked;
+        lunch = uniqueWithMetadata;
         lunch.forEach(r => usedRestaurantIds.add(r.id));
       } else if (meal === 'dinner') {
-        dinner = ranked;
+        dinner = uniqueWithMetadata;
       }
 
-      // Remove assigned restaurants from pool for next meal
-      allRestaurants = allRestaurants.filter(r => !ranked.find(rr => rr.id === r.id));
+      // Cache the results with variable TTL based on validation
+      if (uniqueWithMetadata.length > 0) {
+        const ttlHours = validationResult.isValid ? 168 : 24;
+        await cacheRecommendations(cityId, routeHash, meal, uniqueWithMetadata, aiResult.cost, ttlHours);
 
-      // Cache the results
-      if (ranked.length > 0) {
-        await cacheRecommendations(cityId, routeHash, meal, ranked, aiResult.cost / emptyMeals.length);
+        if (validationResult.isValid) {
+          console.log(`[HybridEngine] ${meal} validated (score=${validationResult.score}), cached for 7 days`);
+        } else {
+          console.log(`[HybridEngine] ${meal} failed validation (score=${validationResult.score}), cached for 24h`);
+        }
       }
 
-      console.log(`[HybridEngine] Assigned ${ranked.length} restaurants to ${meal}`);
+      console.log(`[HybridEngine] Assigned ${uniqueWithMetadata.length} restaurants to ${meal}`);
+    }
+
+    // Log validation summary for Venice or other cities with AI generation
+    if (cityId.toLowerCase().includes('venice') || Object.keys(mealValidations).length > 0) {
+      console.log(`[HybridEngine] ${cityId} generation complete:`);
+      for (const [meal, validation] of Object.entries(mealValidations)) {
+        console.log(`[HybridEngine]   ${meal}: ${validation.score}/100 (${validation.issues} issues)`);
+      }
     }
   } else {
     // Update source priority from first pass
     if (breakfastResult.source === 'ai' || lunchResult.source === 'ai' || dinnerResult.source === 'ai') {
       overallSource = 'ai';
+    } else if (breakfastResult.source === 'stale_cache' || lunchResult.source === 'stale_cache' || dinnerResult.source === 'stale_cache') {
+      overallSource = 'stale_cache';
     } else if (breakfastResult.source === 'cache' || lunchResult.source === 'cache' || dinnerResult.source === 'cache') {
       overallSource = 'cache';
     }
